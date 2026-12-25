@@ -12,6 +12,7 @@ object Prefs {
     const val GEMINI_KEY = "gemini_key"
     const val USE_DEEPL = "use_deepl"
     const val USE_GEMINI = "use_gemini"
+    const val DEEPL_FIRST = "deepl_first"     // true なら DeepL を Gemini より先に使う
     const val USE_LOCAL = "use_local"         // 同じLANのPC(LM Studio)で翻訳するか
     const val LOCAL_ADDRESS = "local_address" // PCのアドレス(例 192.168.1.10:1234)
     const val LOCAL_MODEL = "local_model"     // LM Studio のモデル名
@@ -28,8 +29,14 @@ object Prefs {
     const val TONE_BAD = 2
     val TONE_NAMES = listOf("まじめ", "ふつう", "ワル")
 
+    const val WINDOW_WIDTH_NOW = "window_width_2"
+    const val DEFAULT_WINDOW_WIDTH = 0.9f
     const val DEFAULT_WINDOW_RATIO = 0.6f
     const val DEFAULT_LOCAL_MODEL = "gemma-4-12b-it-qat"
+
+    // 字幕ウィンドウの幅。前の版は画面いっぱいが初期値だったので、そのままの人も9割にする
+    fun windowWidth(p: SharedPreferences) = p.getFloat(WINDOW_WIDTH_NOW, 0f).takeIf { it > 0f }
+        ?: p.getFloat(WINDOW_WIDTH, 1f).takeIf { it < 0.98f } ?: DEFAULT_WINDOW_WIDTH
 
     fun of(ctx: Context): SharedPreferences = ctx.getSharedPreferences(NAME, Context.MODE_PRIVATE)
 

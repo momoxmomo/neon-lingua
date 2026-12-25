@@ -71,7 +71,7 @@ class PlayerActivity : AppCompatActivity() {
         captionArea = FrameLayout(this).apply { setBackgroundColor(Theme.BG) }
         root.addView(captionArea, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, captionRatio))
         captionArea.addView(TextView(this).apply {
-            text = "準備中…"; textSize = 16f
+            text = "字幕を起動中…"; textSize = 16f
             typeface = ui.mono; setTextColor(Theme.YELLOW)
             setPadding(ui.px(16), ui.px(16), ui.px(16), ui.px(16))
         })
@@ -81,6 +81,8 @@ class PlayerActivity : AppCompatActivity() {
         CaptionService.embeddedView?.let { attachCaption(it) }
         // 字幕の「END」で止まったら、この画面も閉じる
         CaptionService.onStopped = { runOnUiThread { finishAndRemoveTask() } }
+
+        CaptionService.onQuit = { quit() }
 
         // 戻る操作はまずYouTubeの中で戻る
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
@@ -106,6 +108,7 @@ class PlayerActivity : AppCompatActivity() {
     override fun onDestroy() {
         CaptionService.onEmbeddedReady = null
         CaptionService.onStopped = null
+        CaptionService.onQuit = null
         if (isFinishing) stopService(Intent(this, CaptionService::class.java))
         web.destroy()
         super.onDestroy()

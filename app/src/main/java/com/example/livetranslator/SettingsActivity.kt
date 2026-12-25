@@ -13,6 +13,7 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.widget.doAfterTextChanged
 import java.io.IOException
 import kotlin.concurrent.thread
 
@@ -45,7 +46,7 @@ class SettingsActivity : AppCompatActivity() {
         fun add(v: View, top: Int = 6) =
             root.addView(v, LinearLayout.LayoutParams(ui.full, ui.wrap).apply { topMargin = ui.px(top) })
         // 列の幅はどの行も同じにする:重み2は2列分(間のすき間8dpも含む)、重み0は右端のボタンで幅を固定
-        fun row(vararg cells: Pair<View, Float>, top: Int = 6) = add(LinearLayout(this).apply {
+        fun line(vararg cells: Pair<View, Float>) = LinearLayout(this).apply {
             orientation = if (wide) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
             cells.forEachIndexed { i, (v, weight) ->
                 ((v as? ViewGroup)?.getChildAt(0) as? TextView ?: v as? TextView)?.let {
@@ -54,30 +55,37 @@ class SettingsActivity : AppCompatActivity() {
                 addView(v, if (wide) LinearLayout.LayoutParams(ui.px(if (weight == 0f) 122 else if (weight == 2f) 8 else 0), ui.full, weight).apply { if (i > 0) marginStart = ui.px(8) }
                     else LinearLayout.LayoutParams(ui.full, ui.wrap).apply { if (i > 0) topMargin = ui.px(6) })
             }
-        }, top)
+        }
+        fun row(vararg cells: Pair<View, Float>) = add(line(*cells))
         fun section(t: String) = ui.addLabel(root, ui.section(t), 14)
         fun small(t: String, size: Float = 11f, color: Int = Theme.NOTE) = TextView(this).apply {
             text = t; textSize = size; typeface = ui.mono; setTextColor(color)
         }
 
-        // ---------- 上部:戻る+タイトル ----------
+        // ---------- 上部:ほかの画面と同じ形のボタン+タイトル ----------
+        // ホームから開いたら HOME、字幕や再生画面から開いたら元の画面へ戻る BACK
+        add(LinearLayout(this).apply {
+            fun put(word: String, color: Int, f: () -> Unit) = addView(ui.word(word, color, onTap = f),
+                LinearLayout.LayoutParams(0, ui.wrap, 1f).apply { setMargins(ui.px(3), 0, ui.px(3), 0) })
+            if (intent.hasExtra(EXTRA_FROM_OVERLAY)) put("BACK", Theme.CYAN) { close() } else put("HOME", Theme.YELLOW) { close() }
+            put("END", Theme.RED) { quit() }
+        }, 0)
         val top = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        top.addView(ui.word("BACK", Theme.CYAN, if (Theme.pop) 58 else 42) { close() })
         if (Theme.pop) top.addView(PopTitle(this, "CONFIG", ""),
-            LinearLayout.LayoutParams(0, ui.wrap, 1f).apply { marginStart = ui.px(12) })
+            LinearLayout.LayoutParams(0, ui.wrap, 1f))
         else if (Theme.fx) top.addView(CyberTitle(this, "CONFIG", ""),
-            LinearLayout.LayoutParams(0, ui.wrap, 1f).apply { marginStart = ui.px(12) })
+            LinearLayout.LayoutParams(0, ui.wrap, 1f))
         else top.addView(TextView(this).apply {
             text = "CONFIG"
             textSize = 22f
             typeface = ui.monoBold
             setTextColor(Theme.YELLOW)
-            setPadding(ui.px(16), 0, 0, 0)
+            setPadding(ui.px(4), 0, 0, 0)
         })
-        root.addView(top)
+        add(top, 8)
         if (!Theme.pop) root.addView(View(this).apply {
             if (Theme.fx) background = CyberHazard(resources.displayMetrics.density, Theme.YELLOW) else setBackgroundColor(Theme.YELLOW) },
             LinearLayout.LayoutParams(ui.full, ui.px(if (Theme.fx) 6 else 2)).apply { topMargin = ui.px(12) })
@@ -106,7 +114,7 @@ class SettingsActivity : AppCompatActivity() {
             // 字幕ウィンドウの高さ(字幕の下のつまみでも変えられる)
             ui.withInfo(slider("字幕の高さ", 20, 90, (prefs.getFloat(Prefs.WINDOW_RATIO, Prefs.DEFAULT_WINDOW_RATIO) * 100).toInt()) { pct, fromUser ->
                 if (fromUser) prefs.edit().putFloat(Prefs.WINDOW_RATIO, pct / 100f).apply()
-            }, "字幕ウィンドウの高さです。画面の高さに対する割合で決めます。ウィンドウの右下の角をドラッグすると、幅も変えられます。") to 1f)
+            }, "字幕ウィンドウの高さです。画面の高さに対する割合で決めます。ウィンドウを2本の指でつまんだり広げたりすると、幅と高さを一緒に変えられます。右下の角のドラッグでも変えられます。") to 1f)
 
         // ---------- 字幕の文字の色(訳文か原文かをプルダウンで選んで、色をタップ) ----------
         section("■ 文字の色")
@@ -149,22 +157,54 @@ class SettingsActivity : AppCompatActivity() {
         }
         showTones()
         add(toneRow)
-        fun apiToggle(name: String, key: String, note: String) = ui.withInfo(ui.toggle(name, name,
-            { prefs.getBoolean(key, true) }, { prefs.edit().putBoolean(key, it).apply() }), note)
-        // キーの取得ページへの小さなリンク
-        fun keyLink(url: String) = ui.withInfo(small("GET KEY", 14f, Theme.CYAN).apply {
-            background = ui.box(Theme.PANEL, Theme.CYAN, 1)
-            setPadding(ui.px(8), ui.px(8), ui.px(10), ui.px(10))
-            setOnClickListener {
-                try { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) } catch (_: Exception) {}
+        // 使う順番。Gemini と DeepL は、右のボタンで入れ替えられる(順番どおりに上から並べる)
+        val order = small("", 14f, Theme.YELLOW).apply {
+            background = ui.box(Theme.PANEL, Theme.DIM2, 1)
+            setPadding(ui.px(12), ui.px(10), ui.px(12), ui.px(10))
+            setLineSpacing(0f, 1.2f)
+        }
+        fun deeplFirst() = prefs.getBoolean(Prefs.DEEPL_FIRST, false)
+        fun showOrder() {
+            fun api(name: String, use: String, input: EditText) = name + when {
+                input.text.isBlank() -> "(キー未入力)"
+                !prefs.getBoolean(use, true) -> "(オフ)"
+                else -> ""
             }
-        }, "APIキーを発行するページをブラウザで開きます。アカウントが必要です。")
+            val local = "ローカルLLM" + if (addressInput.text.isBlank()) "(未設定)" else if (!prefs.getBoolean(Prefs.USE_LOCAL, false)) "(オフ)" else ""
+            val apis = listOf(api("Gemini", Prefs.USE_GEMINI, geminiInput), api("DeepL", Prefs.USE_DEEPL, deeplInput))
+            order.text = "使う順番: " + (listOf(local) + (if (deeplFirst()) apis.reversed() else apis) + "端末内の翻訳")
+                .mapIndexed { i, t -> "${i + 1} $t" }.joinToString(" → ")
+        }
+        add(ui.withInfo(order, "左から順に試し、使えないときは次へ自動で切り替わります。(オフ)(未設定)(キー未入力)のものは飛ばします。\n\n" +
+            "ローカルLLMは無料なので、いつも最初です。GeminiとDeepLは、下の「▲ 先に使う」で入れ替えられます。"))
+        fun apiToggle(name: String, key: String, note: String) = ui.withInfo(ui.toggle(name, name,
+            { prefs.getBoolean(key, true) }, { prefs.edit().putBoolean(key, it).apply(); showOrder() }), note)
+        val apis = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        // 1つのAPI:切り替え・キー・順番のボタンと、その下にキーの取得ページへのリンク
+        fun api(toggle: View, input: View, isDeepl: Boolean, link: String, url: String) = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            val first = isDeepl == deeplFirst()
+            addView(line(toggle to 1f, input to 2f, small(if (first) "優先中" else "▲ 先に使う", 14f, if (first) Theme.YELLOW else Theme.CYAN).apply {
+                background = ui.box(Theme.PANEL, if (first) Theme.YELLOW else Theme.CYAN, 1)
+                setPadding(ui.px(8), ui.px(10), ui.px(10), ui.px(10))
+                if (!first) setOnClickListener { prefs.edit().putBoolean(Prefs.DEEPL_FIRST, isDeepl).apply(); recreate() }
+            } to 0f))
+            addView(small("▸ $link", 13f, if (Theme.pop) Pop.INK else Theme.CYAN).apply {
+                paintFlags = paintFlags or android.graphics.Paint.UNDERLINE_TEXT_FLAG
+                setPadding(ui.px(2), ui.px(5), ui.px(12), ui.px(7))
+                setOnClickListener { try { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) } catch (_: Exception) {} }
+            }, LinearLayout.LayoutParams(ui.wrap, ui.wrap))
+        }
         geminiInput = ui.secretField("Gemini APIキー(未入力)", Prefs.geminiKey(prefs))
-        row(apiToggle("Gemini", Prefs.USE_GEMINI, "GoogleのAIで翻訳します。ローカルLLMが使えないときに使います。原文をネットへ送ります。キーが空欄なら使いません。") to 1f,
-            ui.withInfo(geminiInput, "GeminiのAPIキーを貼り付けます。この端末の中に保存されます。") to 2f, keyLink("https://aistudio.google.com/apikey") to 0f)
         deeplInput = ui.secretField("DeepL APIキー(未入力)", Prefs.deeplKey(prefs))
-        row(apiToggle("DeepL", Prefs.USE_DEEPL, "DeepLで翻訳します。ローカルLLMもGeminiも使えないときに使います。原文をネットへ送ります。キーが空欄なら使いません。") to 1f,
-            ui.withInfo(deeplInput, "DeepLのAPIキーを貼り付けます。この端末の中に保存されます。") to 2f, keyLink("https://www.deepl.com/ja/pro-api") to 0f)
+        val geminiRow = api(apiToggle("Gemini", Prefs.USE_GEMINI, "GoogleのAIで翻訳します。原文をネットへ送ります。キーが空欄なら使いません。"),
+            ui.withInfo(geminiInput, "GeminiのAPIキーを貼り付けます。この端末の中に保存されます。"), false,
+            "Gemini APIキーを取得(Google AI Studio)", "https://aistudio.google.com/apikey")
+        val deeplRow = api(apiToggle("DeepL", Prefs.USE_DEEPL, "DeepLで翻訳します。原文をネットへ送ります。キーが空欄なら使いません。"),
+            ui.withInfo(deeplInput, "DeepLのAPIキーを貼り付けます。この端末の中に保存されます。"), true,
+            "DeepL APIキーを取得(DeepL API Free)", "https://www.deepl.com/ja/pro-api")
+        for (v in if (deeplFirst()) listOf(deeplRow, geminiRow) else listOf(geminiRow, deeplRow)) apis.addView(v)
+        add(apis)
 
         // ---------- 自宅のPC(翻訳は LM Studio、聞き取りは whisper.cpp。使えないときは上の翻訳APIや端末内の Vosk) ----------
         section("■ 自宅のPC")
@@ -172,20 +212,25 @@ class SettingsActivity : AppCompatActivity() {
             minHeight = 0; minimumHeight = 0; minWidth = 0; minimumWidth = 0
             setPadding(ui.px(8), ui.px(10), ui.px(10), ui.px(10))
         }, note)
-        val result = small("※ 翻訳はLM Studio(LANからの接続を許可)、音声認識はwhisper.cppのサーバーを、PCで起動しておきます。\n" +
+        fun resultLine() = small("", 13f, if (Theme.pop) Pop.INK else Theme.WHITE).apply { visibility = View.GONE; setPadding(ui.px(4), ui.px(2), ui.px(4), ui.px(6)) }
+        val localResult = resultLine()
+        val whisperResult = resultLine()
+        val allResult = resultLine()
+        val pcNote = small("※ 翻訳はLM Studio(LANからの接続を許可)、音声認識はwhisper.cppのサーバーを、PCで起動しておきます。\n" +
             "※ 原文と再生中の音声を、暗号化せずにPCへ送ります。自宅など、信頼できるWi-Fiで使ってください。")
         // つながったら、そのまま使えるようにオンにする
         val localToggle = ui.toggle("ローカルLLM", "ローカルLLM",
             { prefs.getBoolean(Prefs.USE_LOCAL, false) },
-            { prefs.edit().putBoolean(Prefs.USE_LOCAL, it).apply() })
+            { prefs.edit().putBoolean(Prefs.USE_LOCAL, it).apply(); showOrder() })
         addressInput = ui.textField("例 192.168.1.10:1234", Prefs.localAddress(prefs))
         modelInput = ui.textField("モデル名 ${Prefs.DEFAULT_LOCAL_MODEL}", Prefs.localModel(prefs))
-        row(ui.withInfo(localToggle, "自宅のPCのLM Studioで翻訳します。オンにすると最優先で使い、接続できないときはGemini、DeepL、端末内の翻訳の順に切り替わります。") to 1f,
+        row(ui.withInfo(localToggle, "自宅のPCのLM Studioで翻訳します。オンにすると最優先で使います。接続できないときは、上の「使う順番」のとおりに切り替わります。") to 1f,
             ui.withInfo(addressInput, "LM Studioを動かしているPCのIPアドレスとポートです。例 192.168.1.10:1234") to 1f,
             ui.withInfo(modelInput, "LM Studioに表示されるモデル名です。空欄なら${Prefs.DEFAULT_LOCAL_MODEL}を使います。") to 1f,
             testButton("PCに接続して、1文を翻訳します。成功すると、ローカルLLMがオンになります。") {
-            testLocal(result) { if (!prefs.getBoolean(Prefs.USE_LOCAL, false)) localToggle.performClick() }
+            testLocal(localResult) { if (!prefs.getBoolean(Prefs.USE_LOCAL, false)) localToggle.performClick() }
         } to 0f)
+        add(localResult, 2)
         val whisperToggle = ui.toggle("Whisper", "Whisper",
             { prefs.getBoolean(Prefs.USE_WHISPER, false) },
             { prefs.edit().putBoolean(Prefs.USE_WHISPER, it).apply() })
@@ -200,8 +245,9 @@ class SettingsActivity : AppCompatActivity() {
             ui.withInfo(whisperInput, "whisper.cppのサーバーを動かしているPCのIPアドレスとポートです。空欄なら、ローカルLLMと同じPCのポート${WhisperClient.DEFAULT_PORT}を使います。") to 1f,
             ui.withInfo(whisperNote, "Whisperのモデルは、PCでサーバーを起動するときに決まります。ここでは変えられません。") to 1f,
             testButton("PCのWhisperに接続できるか確かめます。成功すると、Whisperがオンになります。") {
-            testWhisper(result) { if (!prefs.getBoolean(Prefs.USE_WHISPER, false)) whisperToggle.performClick() }
+            testWhisper(whisperResult) { if (!prefs.getBoolean(Prefs.USE_WHISPER, false)) whisperToggle.performClick() }
         } to 0f)
+        add(whisperResult, 2)
         // 登録したものを、まとめて確かめる(オン・オフは変えない)
         val summary = small("", 14f, Theme.DIM3).apply {
             background = ui.box(Theme.PANEL, Theme.DIM2, 1)
@@ -213,10 +259,13 @@ class SettingsActivity : AppCompatActivity() {
         }, "ローカルLLM・Whisper・Gemini・DeepLのうち、IPアドレスかAPIキーを入力したものを確かめます。") to 1f,
             summary to 2f,
             testButton("入力したサーバーを、まとめて同時に確かめます。オンとオフは変わりません。GeminiとDeepLは、無料枠を1文ぶん使います。", "TEST ALL") {
-            testAll(summary, result)
+            testAll(summary, allResult)
         } to 0f)
         summary.text = "まとめて確かめます"
-        add(result)
+        add(allResult, 2)
+        add(pcNote)
+        for (f in listOf(geminiInput, deeplInput, addressInput)) f.doAfterTextChanged { showOrder() }
+        showOrder()
 
         // ---------- このアプリについて(押すと開く) ----------
         val about = small("YouTubeなどの音声を認識して、日本語の字幕にします。\n\n" +
@@ -244,7 +293,7 @@ class SettingsActivity : AppCompatActivity() {
 
         setContentView(scroll)
 
-        // 戻る操作も「BACK」と同じ動きにする
+        // 戻る操作も、左上のボタンと同じ動きにする
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() = close()
         })
@@ -270,6 +319,7 @@ class SettingsActivity : AppCompatActivity() {
         )
         if (jobs.isEmpty()) { summary.text = "IPアドレスかAPIキーを入力してください"; return }
         testing = true
+        result.visibility = View.VISIBLE
         val lines = jobs.map { "… ${it.name}: 接続中" }.toMutableList()
         var done = 0
         var good = 0
@@ -293,6 +343,7 @@ class SettingsActivity : AppCompatActivity() {
 
     // 接続テスト:1文を2回訳させる(1回目はモデルの読み込みを含むので、2回目の時間を表示する)
     private fun testLocal(result: TextView, onSuccess: () -> Unit) {
+        result.visibility = View.VISIBLE
         val address = Prefs.cleanAddress(addressInput.text.toString())
         val model = modelInput.text.toString().trim().ifBlank { Prefs.DEFAULT_LOCAL_MODEL }
         if (address.isBlank()) { result.text = "PCのIPアドレスを入力してください"; return }
@@ -324,6 +375,7 @@ class SettingsActivity : AppCompatActivity() {
 
     // 接続テスト(音声認識):つながったら保存してオンにする
     private fun testWhisper(result: TextView, onSuccess: () -> Unit) {
+        result.visibility = View.VISIBLE
         val typed = Prefs.cleanAddress(whisperInput.text.toString())
         val address = typed.ifBlank { Prefs.defaultWhisperAddress(Prefs.cleanAddress(addressInput.text.toString())) }
         if (address.isBlank()) { result.text = "PCのIPアドレスを入力してください"; return }
@@ -352,6 +404,14 @@ class SettingsActivity : AppCompatActivity() {
         }
     }
 
+    // アプリごと終わる(ほかの画面の END と同じ)
+    private fun quit() {
+        CaptionService.onQuit?.invoke()   // 再生画面が開いていれば閉じる
+        stopService(Intent(this, CaptionService::class.java))
+        MainActivity.current?.finishAndRemoveTask()
+        finishAndRemoveTask()
+    }
+
     // 閉じる:字幕ウィンドウから開いたときは、YouTubeを前面(全画面)に戻してから閉じる
     private fun close() {
         if (intent.getBooleanExtra(EXTRA_FROM_OVERLAY, false)) {
@@ -372,6 +432,8 @@ class SettingsActivity : AppCompatActivity() {
     // 画面を離れるときに入力欄の内容を保存する
     override fun onPause() {
         super.onPause()
+        // 閉じたらすぐ字幕を元に戻す(onDestroy は次の画面が落ち着くまで遅れることがある)
+        if (isFinishing) CaptionService.setOverlayMinimized?.invoke(false)
         Prefs.of(this).edit()
             .putString(Prefs.DEEPL_KEY, deeplInput.text.toString().trim())
             .putString(Prefs.GEMINI_KEY, geminiInput.text.toString().trim())
@@ -381,9 +443,9 @@ class SettingsActivity : AppCompatActivity() {
             .apply()
     }
 
-    // 閉じたら字幕を元に戻す(テーマ切り替えで作り直すときは戻さない)
+    // 裏で片付けられたときも字幕を元に戻す(テーマ切り替えで作り直すときは戻さない)
     override fun onDestroy() {
-        if (!isChangingConfigurations) CaptionService.setOverlayMinimized?.invoke(false)
+        if (!isChangingConfigurations && !isFinishing) CaptionService.setOverlayMinimized?.invoke(false)
         super.onDestroy()
     }
 }

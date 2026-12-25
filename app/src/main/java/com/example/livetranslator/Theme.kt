@@ -20,16 +20,6 @@ object Theme {
 
     // テーマの一覧(設定画面に並ぶ順)。id → (表示名, 配色)
     val THEMES: Map<String, Pair<String, Palette>> = linkedMapOf(
-        // サイバーパンク風:紺の背景に黄・シアン・赤
-        CYBER to ("サイバーパンク" to Palette(
-            white = Color.rgb(240, 240, 240), cyan = Color.rgb(94, 246, 255),
-            red = Color.rgb(255, 59, 92), yellow = Color.rgb(252, 238, 10),
-            bg = Color.rgb(10, 10, 20), panel = Color.rgb(16, 16, 32),
-            dim = Color.rgb(90, 90, 110), dim2 = Color.rgb(60, 60, 80), dim3 = Color.rgb(120, 120, 140),
-            menuBg = Color.argb(220, 20, 20, 30),
-            ja = Color.rgb(240, 240, 240), en = Color.rgb(94, 246, 255),
-            noiseA = Color.rgb(255, 59, 92), noiseB = Color.rgb(94, 246, 255),
-            accent = Color.rgb(252, 238, 10), overlay = Color.rgb(90, 210, 120))),
         // ノーマル:白・黒・グレーだけ。光・ノイズなどの効果は使わない
         NORMAL to ("ノーマル" to Palette(
             white = Color.rgb(240, 240, 240), cyan = Color.rgb(205, 205, 205),
@@ -40,8 +30,18 @@ object Theme {
             ja = Color.rgb(240, 240, 240), en = Color.rgb(170, 170, 170),
             noiseA = Color.rgb(125, 125, 125), noiseB = Color.rgb(125, 125, 125),
             accent = Color.rgb(205, 205, 205), overlay = Color.rgb(125, 125, 125))),
+        // サイバーパンク風:紺の背景に黄・シアン・赤
+        CYBER to ("サイ◯ーパンク風" to Palette(
+            white = Color.rgb(240, 240, 240), cyan = Color.rgb(94, 246, 255),
+            red = Color.rgb(255, 59, 92), yellow = Color.rgb(252, 238, 10),
+            bg = Color.rgb(10, 10, 20), panel = Color.rgb(16, 16, 32),
+            dim = Color.rgb(90, 90, 110), dim2 = Color.rgb(60, 60, 80), dim3 = Color.rgb(120, 120, 140),
+            menuBg = Color.argb(220, 20, 20, 30),
+            ja = Color.rgb(240, 240, 240), en = Color.rgb(94, 246, 255),
+            noiseA = Color.rgb(255, 59, 92), noiseB = Color.rgb(94, 246, 255),
+            accent = Color.rgb(252, 238, 10), overlay = Color.rgb(90, 210, 120))),
         // ペルソナ4風:黄色い背景に虹の帯、傾いた黒い札(絵は Pop.kt。ここの bg は札と字幕の黒)
-        POP to ("ペルソナ4風" to Palette(
+        POP to ("ペ◯ルソナ４風" to Palette(
             white = Color.WHITE, cyan = Pop.BLUE,
             red = Color.rgb(255, 74, 61), yellow = Pop.YELLOW,
             bg = Pop.INK, panel = Pop.INK,
@@ -99,6 +99,9 @@ object Theme {
     val noiseB get() = palette.noiseB
     val accent get() = palette.accent
     val overlayNoise get() = palette.overlay
+    // 字幕ウィンドウの二重の枠(外側・内側)
+    val frameOuter get() = if (name == NORMAL) WHITE else YELLOW
+    val frameInner get() = if (pop) Pop.INK else if (fx) CYAN else DIM
 
     // 保存されたテーマと色を読み込む(各画面の最初と、設定が変わったときに呼ぶ)
     fun load(p: SharedPreferences) {

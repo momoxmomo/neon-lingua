@@ -14,6 +14,7 @@ import android.graphics.Typeface
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.LayerDrawable
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioPlaybackCaptureConfiguration
@@ -54,6 +55,8 @@ import kotlin.random.Random
 // 再生中の音声を取り込み → 英語に文字起こし → 日本語に翻訳 → 字幕として表示する
 class CaptionService : Service() {
 
+    enum class Mode { OFF, WINDOW, EMBED, DIRECT }
+
     companion object {
         const val EXTRA_CODE = "code"
         const val EXTRA_DATA = "data"
@@ -64,11 +67,14 @@ class CaptionService : Service() {
         var embeddedView: View? = null
         var onEmbeddedReady: ((View) -> Unit)? = null
         var onStopped: (() -> Unit)? = null
+        var onQuit: (() -> Unit)? = null   // アプリ内の再生画面を閉じる
+        var mode = Mode.OFF   // 今どの形で動いているか(二重に始めないため)
         var speaker = ""   // 名札に出す名前(アプリ内の再生画面で見ている動画のチャンネル名)
         // 字幕ウィンドウの最小化/元に戻す(設定画面を開いている間は最小化する)
         var setOverlayMinimized: ((Boolean) -> Unit)? = null
 
         private const val CH_ID = "caption"
+        private const val FRAME = 8                    // 字幕ウィンドウの枠の太さ(dp)
         private const val VOSK = "Vosk(端末内)"
         private const val MLKIT = "ML Kit(端末内)"
         private const val SAMPLE_RATE = 16000
@@ -95,6 +101,7 @@ class CaptionService : Service() {
     private var audioRecord: AudioRecord? = null
     private var worker: Thread? = null
     @Volatile private var running = false
+    private var started = false                        // 始めたか(running は準備が終わってから true になる)
     private var closed = false                         // 終了したか(準備中に閉じると、準備はあとから終わる)
     private var model: Model? = null
     private var translator: Translator? = null
@@ -106,14 +113,27 @@ class CaptionService : Service() {
     private val whisper = WhisperClient()
 
     // ---------- 今使っているもの(一番下の帯に流す。メインスレッドで読み書きする) ----------
-    private var heardBy = "準備中"
-    private var translatedBy = "準備中"
+    private var heardBy = ""        // 空なら、まだ1文も聞き取っていない
+    private var translatedBy = ""
+    // 最初の文が来るまでは、最初に使うものの名前と、起動中か音声待ちかを出す
+    private fun waiting(name: String, ready: Boolean) = if (ready) "$name 音声待ち" else "${name}を起動中"
+    private fun firstHearing() = waiting(if (Prefs.useWhisper(prefs)) "Whisper(PC)" else VOSK, running)
+    private fun firstTranslation(): String {
+        val gemini = prefs.getBoolean(Prefs.USE_GEMINI, true) && Prefs.geminiKey(prefs).isNotBlank()
+        val deepl = prefs.getBoolean(Prefs.USE_DEEPL, true) && Prefs.deeplKey(prefs).isNotBlank()
+        return when {
+            Prefs.useLocal(prefs) -> waiting("ローカルLLM(PC)", local.isReady(Prefs.localAddress(prefs), Prefs.localModel(prefs)))
+            deepl && (!gemini || prefs.getBoolean(Prefs.DEEPL_FIRST, false)) -> waiting("DeepL(ネット)", running)
+            gemini -> waiting("Gemini(ネット)", running)
+            else -> waiting(MLKIT, translatorReady)
+        }
+    }
     private var heardMs = 0L
     private var translatedMs = 0L
     private fun engines(): List<Pair<String, String>> {
         fun sec(ms: Long) = "%.1f秒".format(ms / 1000.0)
         val speed = listOfNotNull(heardMs.takeIf { it > 0 }?.let { "音声認識 ${sec(it)}" }, translatedMs.takeIf { it > 0 }?.let { "翻訳 ${sec(it)}" })
-        return listOfNotNull("音声認識" to heardBy, "翻訳" to translatedBy,
+        return listOfNotNull("音声認識" to heardBy.ifEmpty { firstHearing() }, "翻訳" to translatedBy.ifEmpty { firstTranslation() },
             if (speed.isEmpty()) null else "速さ" to speed.joinToString(" / "),
             "口調" to Prefs.TONE_NAMES[Prefs.tone(prefs)])
     }
@@ -203,11 +223,13 @@ class CaptionService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (running) return START_NOT_STICKY
+        if (started) return START_NOT_STICKY   // 準備中にもう一度始めると、字幕ウィンドウが二重になる
+        started = true
         prefs = Prefs.of(this)
         prefs.registerOnSharedPreferenceChangeListener(prefListener)
         direct = intent?.getBooleanExtra(EXTRA_DIRECT, false) ?: false
         embed = direct || intent?.getBooleanExtra(EXTRA_EMBED, false) ?: false
+        mode = if (direct) Mode.DIRECT else if (embed) Mode.EMBED else Mode.WINDOW
         if (!direct) startAsForeground()
         showCaptionWindow()
 
@@ -223,7 +245,7 @@ class CaptionService : Service() {
             }, main)
         }
 
-        setStatus("音声認識モデルを準備中…")
+        setStatus("音声認識(Vosk)を起動中…")
         prepareTranslator()
         if (Prefs.useWhisper(prefs)) whisper.warmUp(Prefs.whisperAddress(prefs))
         if (Prefs.useLocal(prefs)) local.warmUp(Prefs.localAddress(prefs), Prefs.localModel(prefs))
@@ -235,6 +257,7 @@ class CaptionService : Service() {
 
     override fun onDestroy() {
         closed = true
+        mode = Mode.OFF
         setOverlayMinimized = null
         if (::prefs.isInitialized) prefs.unregisterOnSharedPreferenceChangeListener(prefListener)
         running = false
@@ -252,6 +275,7 @@ class CaptionService : Service() {
             if (embed) (it.parent as? ViewGroup)?.removeView(it)
             else try { wm?.removeView(it) } catch (_: Exception) {}
         }
+        keyboardProbe?.let { try { wm?.removeView(it) } catch (_: Exception) {} }
         embeddedView = null
         onStopped?.invoke()
         super.onDestroy()
@@ -455,12 +479,13 @@ class CaptionService : Service() {
             if (!line.natural) { line.updateJa(ja); startTicker() }
         }
 
-        // 優先順:ローカルLLM(PCで動く)→ Gemini(口語に強い)→ DeepL → ML Kit のまま
+        // 優先順:ローカルLLM(PCで動く)→ Gemini と DeepL(どちらが先かは設定で選ぶ)→ ML Kit のまま
         // 設定でオフにしたAPIは使わない。直前の英文を文脈として渡す
         val context = recentEnglish.joinToString("\n")
         val gKey = if (prefs.getBoolean(Prefs.USE_GEMINI, true)) Prefs.geminiKey(prefs) else ""
         val dKey = if (prefs.getBoolean(Prefs.USE_DEEPL, true)) Prefs.deeplKey(prefs) else ""
         val tone = Prefs.tone(prefs)
+        val deeplFirst = prefs.getBoolean(Prefs.DEEPL_FIRST, false)
         val useLocal = Prefs.useLocal(prefs)
         val address = Prefs.localAddress(prefs)
         val localModel = Prefs.localModel(prefs)
@@ -468,9 +493,10 @@ class CaptionService : Service() {
             net.execute {
                 val began = SystemClock.elapsedRealtime()
                 var by = ""
+                fun viaGemini() = if (gKey.isNotBlank()) gemini.translate(gKey, text, context, tone)?.also { by = "${GeminiClient.MODEL}(ネット)" } else null
+                fun viaDeepl() = if (dKey.isNotBlank()) deepl.translate(dKey, text, context, tone)?.also { by = "DeepL(ネット)" } else null
                 val ja = (if (useLocal) local.translate(address, localModel, text, context, tone)?.also { by = "${localModel.substringAfterLast('/').removeSuffix(".gguf")}(PC)" } else null)
-                    ?: (if (gKey.isNotBlank()) gemini.translate(gKey, text, context, tone)?.also { by = "${GeminiClient.MODEL}(ネット)" } else null)
-                    ?: (if (dKey.isNotBlank()) deepl.translate(dKey, text, context, tone)?.also { by = "DeepL(ネット)" } else null)
+                    ?: (if (deeplFirst) viaDeepl() ?: viaGemini() else viaGemini() ?: viaDeepl())
                 val ms = SystemClock.elapsedRealtime() - began
                 main.post {
                     if (ja != null) { translated(by, ms); line.natural = true; line.updateJa(ja); startTicker() }
@@ -697,7 +723,7 @@ class CaptionService : Service() {
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             background = windowBackground()   // 透過させない
-            setPadding(24, 16, 24, 16)
+            if (embed) setPadding(24, 16, 24, 16) else setPadding(px(FRAME + 7), px(FRAME + 4), px(FRAME + 7), px(FRAME + 4))
         }
         // 字幕の中身(最小化のときに丸ごと隠す)
         val content = CaptionColumn(this)
@@ -706,15 +732,19 @@ class CaptionService : Service() {
         val engineBar = EngineTicker(this) { engines() }
         box.addView(engineBar, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
             .apply { topMargin = px(4) })
-        // 最小化したときに出る小さなチップ(タップで元に戻す)
+        // 最小化したときに出る札(タップで元に戻す)。枠はウィンドウと同じ二重の枠
         val chip = TextView(this).apply {
-            text = "CAPTION"
-            sized(this, 16f)
-            setTextColor(Theme.accent)
+            sized(this, 24f)
             typeface = Typeface.DEFAULT_BOLD
-            val style = { background = buttonBackground(Theme.accent, 0); setTextColor(Theme.accent) }
+            gravity = Gravity.CENTER
+            val style = {
+                setBackgroundColor(Theme.accent); setTextColor(Theme.BG)
+                text = android.text.SpannableString("字幕\nタップで開く").apply {
+                    setSpan(android.text.style.RelativeSizeSpan(0.6f), 3, length, 0)
+                }
+            }
             style(); restyle.add(style)
-            if (Theme.pop) setPadding(px(12), px(6), px(14), px(9)) else setPadding(24, 12, 24, 12)
+            setPadding(px(20), px(10), px(20), px(12))
             visibility = View.GONE
         }
         box.addView(chip)
@@ -734,7 +764,7 @@ class CaptionService : Service() {
 
         // お知らせ(準備中・エラーなど)
         statusView = TextView(this).apply {
-            setTextColor(Theme.accent); text = "準備中…"
+            setTextColor(Theme.accent); text = "字幕を起動中…"
             sized(this, 20f)
             typeface = if (Theme.pop) Typeface.DEFAULT_BOLD else if (Theme.fx) Typeface.MONOSPACE else Typeface.DEFAULT
         }
@@ -868,14 +898,16 @@ class CaptionService : Service() {
         val full = WindowManager.LayoutParams.MATCH_PARENT
         // 幅は画面いっぱいか、画面に対する割合
         fun savedWidth(): Int {
-            val r = prefs.getFloat(Prefs.WINDOW_WIDTH, 1f)
+            val r = Prefs.windowWidth(prefs)
             return if (r >= 0.98f) full else maxOf((screenW * r).toInt(), minOf(px(280), screenW))
         }
         var windowW = savedWidth()
-        fun frame() {   // どのアプリの上でも境目がわかるように、濃い枠で囲む
-            box.foreground = if (minimized || !(Theme.pop || Theme.fx)) null
-                else if (Theme.fx) GradientDrawable().apply { setColor(Color.TRANSPARENT); setStroke(px(2), Theme.accent) }
-                else GradientDrawable().apply { setColor(Color.TRANSPARENT); setStroke(px(4), Pop.INK) }
+        fun frame() {   // 浮いているウィンドウだとわかるように、テーマの2色の太い枠で二重に囲む
+            fun line(color: Int) = GradientDrawable().apply { setColor(Color.TRANSPARENT); setStroke(px(FRAME / 2), color) }
+            box.foreground = LayerDrawable(arrayOf(line(Theme.frameOuter), line(Theme.frameInner))).apply {
+                val d = px(FRAME / 2)
+                setLayerInset(1, d, d, d, d)
+            }
         }
         frame(); restyle.add { frame() }
         var windowH = (screenH * prefs.getFloat(Prefs.WINDOW_RATIO, Prefs.DEFAULT_WINDOW_RATIO)).toInt()
@@ -884,8 +916,21 @@ class CaptionService : Service() {
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
             PixelFormat.TRANSLUCENT
-        ).apply { gravity = Gravity.TOP or Gravity.START; y = minOf(600, screenH - windowH) }
-        fun relayout() = w.updateViewLayout(box, lp)
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START; y = minOf(600, screenH - windowH)
+            if (windowW != full) x = (screenW - windowW) / 2
+        }
+        // キーボードが出ている間は、その上に収める(収まらないときは低くする)
+        var keyboardTop = Int.MAX_VALUE   // キーボードの上端(lp.y と同じ基準)
+        var openY = 0                     // キーボードが出る前の縦の位置
+        fun relayout() {
+            if (keyboardTop != Int.MAX_VALUE) {
+                val h = if (minimized) box.height else minOf(windowH, keyboardTop)
+                if (!minimized) lp.height = h
+                lp.y = lp.y.coerceIn(0, maxOf(0, keyboardTop - h))
+            }
+            w.updateViewLayout(box, lp)
+        }
         // 画面の外へ出て、つかめなくなるのを防ぐ
         fun keepInside() {
             lp.x = if (minimized || windowW == full) 0 else lp.x.coerceIn(0, maxOf(0, screenW - windowW))
@@ -907,7 +952,9 @@ class CaptionService : Service() {
             }
             transparent = on
             box.background = if (on) null else windowBackground()
-            box.setPadding(if (on) 0 else 24, if (on) 0 else 16, if (on) 0 else 24, if (on) 0 else 16)
+            val padX = px(if (on) FRAME else FRAME + 7)
+            val padY = px(if (on) FRAME else FRAME + 4)
+            box.setPadding(padX, padY, padX, padY)
             lp.width = if (on) WindowManager.LayoutParams.WRAP_CONTENT else windowW
             lp.height = if (on) WindowManager.LayoutParams.WRAP_CONTENT else windowH
             lp.gravity = if (on) Gravity.TOP or Gravity.END else Gravity.TOP or Gravity.START
@@ -926,6 +973,38 @@ class CaptionService : Service() {
             }
         })
 
+        fun saveSize() = prefs.edit().putFloat(Prefs.WINDOW_RATIO, windowH.toFloat() / screenH)
+            .putFloat(Prefs.WINDOW_WIDTH_NOW, if (windowW == full) 1f else windowW.toFloat() / screenW).apply()
+
+        // 2本指で大きさを変える(つまむと小さく、開くと大きく。ウィンドウの真ん中は動かさない)
+        // ウィンドウ自体が動くので、指の間隔は画面の座標で測る
+        var pinching = false   // 2本目の指が触れてから、全部の指が離れるまで
+        var pinchSpan = 1f
+        var pinchW = 0
+        var pinchH = 0
+        var pinchX = 0
+        var pinchY = 0
+        fun span(e: MotionEvent) = maxOf(1f, kotlin.math.hypot(e.getRawX(1) - e.getRawX(0), e.getRawY(1) - e.getRawY(0)))
+        fun pinch(e: MotionEvent) {
+            when (e.actionMasked) {
+                MotionEvent.ACTION_POINTER_DOWN -> if (e.pointerCount == 2 && !minimized) {
+                    pinching = true
+                    pinchSpan = span(e); pinchW = box.width; pinchH = lp.height
+                    pinchX = lp.x + pinchW / 2; pinchY = lp.y + pinchH / 2
+                }
+                MotionEvent.ACTION_MOVE -> if (pinching && e.pointerCount == 2) {
+                    val k = span(e) / pinchSpan
+                    val wantW = (pinchW * k).toInt().coerceIn(minOf(px(280), screenW), screenW)
+                    windowW = if (wantW >= screenW * 0.98f) full else wantW
+                    windowH = (pinchH * k).toInt().coerceIn((screenH * 0.15f).toInt(), (screenH * 0.95f).toInt())
+                    lp.width = windowW; lp.height = windowH
+                    lp.x = pinchX - wantW / 2; lp.y = pinchY - windowH / 2
+                    keepInside(); relayout()
+                    openY = lp.y
+                }
+            }
+        }
+
         // ドラッグで移動(幅を狭めているときは左右にも動く)
         var startX = 0
         var startY = 0
@@ -933,12 +1012,16 @@ class CaptionService : Service() {
         var touchY = 0f
         box.setOnTouchListener { _, e ->
             detector.onTouchEvent(e)
-            when (e.action) {
+            pinch(e)
+            if (pinching) {
+                if (e.actionMasked == MotionEvent.ACTION_UP || e.actionMasked == MotionEvent.ACTION_CANCEL) { pinching = false; saveSize() }
+            } else when (e.actionMasked) {
                 MotionEvent.ACTION_DOWN -> { startX = lp.x; startY = lp.y; touchX = e.rawX; touchY = e.rawY }
                 MotionEvent.ACTION_MOVE -> {
                     lp.x = startX + (e.rawX - touchX).toInt()
                     lp.y = startY + (e.rawY - touchY).toInt()
                     keepInside(); relayout()
+                    openY = lp.y   // 自分で動かしたら、キーボードを閉じてもその位置のまま
                 }
             }
             true
@@ -964,9 +1047,7 @@ class CaptionService : Service() {
                     }
                     relayout()
                 }
-                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL ->
-                    prefs.edit().putFloat(Prefs.WINDOW_RATIO, windowH.toFloat() / screenH)
-                        .putFloat(Prefs.WINDOW_WIDTH, if (windowW == full) 1f else windowW.toFloat() / screenW).apply()
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> saveSize()
             }
             true
         }
@@ -988,6 +1069,44 @@ class CaptionService : Service() {
         }
 
         w.addView(box, lp)
+        watchKeyboard(w) { top ->
+            if (closed || !box.isAttachedToWindow) return@watchKeyboard
+            if (top == null) {
+                if (keyboardTop == Int.MAX_VALUE) return@watchKeyboard
+                keyboardTop = Int.MAX_VALUE
+                lp.y = openY
+                if (!minimized) lp.height = windowH
+            } else {
+                if (keyboardTop == Int.MAX_VALUE) openY = lp.y
+                // 画面の座標と lp.y のずれ(ステータスバーのぶん)を引く
+                val at = IntArray(2).also { box.getLocationOnScreen(it) }
+                keyboardTop = maxOf(px(120), top - (at[1] - lp.y))
+            }
+            relayout()
+        }
+    }
+
+    // キーボードの出入りを知る:見えない細い窓を重ね、その高さの変化を見る(権限はいらない)
+    private var keyboardProbe: View? = null
+    private fun watchKeyboard(w: WindowManager, onChange: (Int?) -> Unit) {
+        val probe = View(this)
+        // キーボードが出ると、この窓だけが低くなる。画面の下に大きく空いたら、キーボードが出ているとみなす
+        probe.addOnLayoutChangeListener { v, _, _, _, _, _, _, _, _ ->
+            v.post {
+                val real = android.graphics.Point().also { @Suppress("DEPRECATION") w.defaultDisplay.getRealSize(it) }
+                val bottom = IntArray(2).also { v.getLocationOnScreen(it) }[1] + v.height
+                onChange(if (real.y - bottom > 120 * resources.displayMetrics.density) bottom else null)
+            }
+        }
+        @Suppress("DEPRECATION")
+        val lp = WindowManager.LayoutParams(1, WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM,
+            PixelFormat.TRANSPARENT).apply {
+            gravity = Gravity.TOP or Gravity.START
+            softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
+        }
+        w.addView(probe, lp)
+        keyboardProbe = probe
     }
 }
 

@@ -28,6 +28,9 @@ class LocalLlmClient {
     @Volatile private var nextTry = 0L
     private val warming = AtomicBoolean(false)
 
+    // モデルの読み込みが終わり、すぐ訳せるか
+    fun isReady(address: String, model: String) = readyFor == target(address, model)
+
     // 裏でモデルを読み込ませておく(読み込みが終わるまで translate は null を返す)
     fun warmUp(address: String, model: String) {
         if (address.isBlank() || model.isBlank() || SystemClock.elapsedRealtime() < nextTry) return
