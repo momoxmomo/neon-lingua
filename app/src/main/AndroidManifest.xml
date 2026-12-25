@@ -18,7 +18,8 @@
         android:icon="@mipmap/ic_launcher"
         android:roundIcon="@mipmap/ic_launcher"
         android:theme="@style/Theme.AppCompat.DayNight"
-        android:allowBackup="false">
+        android:allowBackup="false"
+        android:usesCleartextTraffic="true"><!-- LAN内の LM Studio は http のため -->
 
         <activity
             android:name=".MainActivity"

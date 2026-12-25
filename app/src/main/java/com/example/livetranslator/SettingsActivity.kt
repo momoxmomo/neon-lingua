@@ -3,6 +3,7 @@ package com.example.livetranslator
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
+import android.os.SystemClock
 import android.view.Gravity
 import android.view.View
 import android.widget.EditText
@@ -11,6 +12,7 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AppCompatActivity
+import kotlin.concurrent.thread
 
 // 詳細設定画面(表示・翻訳API・字幕の色)
 class SettingsActivity : AppCompatActivity() {
@@ -22,6 +24,9 @@ class SettingsActivity : AppCompatActivity() {
 
     private lateinit var geminiInput: EditText
     private lateinit var deeplInput: EditText
+    private lateinit var addressInput: EditText
+    private lateinit var modelInput: EditText
+    private lateinit var whisperInput: EditText
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -33,13 +38,7 @@ class SettingsActivity : AppCompatActivity() {
         root.setPadding(ui.px(20), ui.px(20), ui.px(20), ui.px(20))
         fun add(v: View, top: Int = 6) =
             root.addView(v, LinearLayout.LayoutParams(ui.full, ui.wrap).apply { topMargin = ui.px(top) })
-        fun section(t: String) = add(TextView(this).apply {
-            text = t
-            textSize = 13f
-            typeface = ui.monoBold
-            setTextColor(Theme.CYAN)
-            setPadding(0, 0, 0, ui.px(2))
-        }, 20)
+        fun section(t: String) = ui.addLabel(root, ui.section(t), 20)
 
         // ---------- 上部:戻る+タイトル ----------
         val top = LinearLayout(this).apply {
@@ -55,7 +54,9 @@ class SettingsActivity : AppCompatActivity() {
             setPadding(ui.px(12), ui.px(8), ui.px(12), ui.px(8))
             setOnClickListener { close() }
         })
-        top.addView(TextView(this).apply {
+        if (Theme.pop) top.addView(PopTitle(this, "SETTINGS", ""),
+            LinearLayout.LayoutParams(0, ui.wrap, 1f).apply { marginStart = ui.px(12) })
+        else top.addView(TextView(this).apply {
             text = "SETTINGS//"
             textSize = 22f
             typeface = ui.monoBold
@@ -64,7 +65,7 @@ class SettingsActivity : AppCompatActivity() {
             setPadding(ui.px(16), 0, 0, 0)
         })
         root.addView(top)
-        root.addView(View(this).apply { setBackgroundColor(Theme.YELLOW) },
+        if (!Theme.pop) root.addView(View(this).apply { setBackgroundColor(Theme.YELLOW) },
             LinearLayout.LayoutParams(ui.full, ui.px(2)).apply { topMargin = ui.px(12) })
 
         // ---------- 表示 ----------
@@ -102,7 +103,7 @@ class SettingsActivity : AppCompatActivity() {
 
         // ---------- 翻訳API(オフ・空欄なら端末内のML Kitだけで翻訳) ----------
         section("■ 翻訳API")
-        // 訳の口調(Gemini・DeepLの訳に反映。端末内のML Kitの訳は変わらない)
+        // 訳の口調(ローカルLLM・Gemini・DeepLの訳に反映。端末内のML Kitの訳は変わらない)
         root.addView(ui.label("訳の口調"))
         val toneRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         fun showTones() {
@@ -116,10 +117,10 @@ class SettingsActivity : AppCompatActivity() {
         showTones()
         add(toneRow, 0)
         add(TextView(this).apply {
-            text = "※ Gemini・DeepL の訳に反映されます(DeepL は まじめ/それ以外 の2段階)"
+            text = "※ ローカルLLM・Gemini・DeepL の訳に反映されます(DeepL は まじめ/それ以外 の2段階)"
             textSize = 11f
             typeface = ui.mono
-            setTextColor(Theme.DIM3)
+            setTextColor(Theme.NOTE)
         }, 4)
         fun apiToggle(name: String, key: String) = ui.toggle("$name を使う", "$name を使わない",
             { prefs.getBoolean(key, true) }, { prefs.edit().putBoolean(key, it).apply() })
@@ -129,7 +130,7 @@ class SettingsActivity : AppCompatActivity() {
             text = "▸ $t"
             textSize = 11f
             typeface = ui.mono
-            setTextColor(Theme.CYAN)
+            setTextColor(Theme.LINK)
             paintFlags = paintFlags or android.graphics.Paint.UNDERLINE_TEXT_FLAG
             setPadding(ui.px(2), 0, 0, 0)
             setOnClickListener {
@@ -143,6 +144,57 @@ class SettingsActivity : AppCompatActivity() {
         deeplInput = ui.secretField("DeepL APIキー(未入力)", Prefs.deeplKey(prefs))
         add(deeplInput, 4)
         keyLink("DeepL APIキーを取得(DeepL API Free)", "https://www.deepl.com/ja/pro-api")
+
+        // ---------- ローカルLLM(同じLANのPCの LM Studio。使えないときは上の翻訳APIに任せる) ----------
+        section("■ ローカルLLM(自宅のPC)")
+        val localToggle = ui.toggle("ローカルLLM を優先して使う", "ローカルLLM を使わない(押すとオン)",
+            { prefs.getBoolean(Prefs.USE_LOCAL, false) },
+            { prefs.edit().putBoolean(Prefs.USE_LOCAL, it).apply() })
+        add(localToggle)
+        root.addView(ui.label("PCのアドレス"))
+        addressInput = ui.textField("例 192.168.1.10:1234", Prefs.localAddress(prefs))
+        add(addressInput, 0)
+        root.addView(ui.label("モデル名"))
+        modelInput = ui.textField(Prefs.DEFAULT_LOCAL_MODEL, Prefs.localModel(prefs))
+        add(modelInput, 0)
+        val testResult = TextView(this).apply {
+            text = "※ PCの LM Studio でサーバーを起動し、LANからの接続を許可してください。\n" +
+                "※ 英文は暗号化せずにPCへ送ります。自宅など、信頼できるWi-Fiで使ってください。"
+            textSize = 11f
+            typeface = ui.mono
+            setTextColor(Theme.NOTE)
+        }
+        add(ui.button("接続テスト", Theme.PANEL, Theme.CYAN, Theme.CYAN, 15f) {
+            testLocal(testResult) {
+                // つながったら、そのまま使えるようにオンにする
+                if (!prefs.getBoolean(Prefs.USE_LOCAL, false)) localToggle.performClick()
+            }
+        }, 10)
+        add(testResult, 4)
+
+        // ---------- 音声認識(同じLANのPCの whisper.cpp。使えないときは端末内の Vosk) ----------
+        section("■ 音声認識(自宅のPC)")
+        val whisperToggle = ui.toggle("PCの Whisper で聞き取り直す", "端末内だけで聞き取る(押すとPCを使う)",
+            { prefs.getBoolean(Prefs.USE_WHISPER, false) },
+            { prefs.edit().putBoolean(Prefs.USE_WHISPER, it).apply() })
+        add(whisperToggle)
+        root.addView(ui.label("PCのアドレス(空欄ならローカルLLMと同じPC)"))
+        whisperInput = ui.textField("例 192.168.1.10:${WhisperClient.DEFAULT_PORT}",
+            prefs.getString(Prefs.WHISPER_ADDRESS, "").orEmpty())
+        add(whisperInput, 0)
+        val whisperResult = TextView(this).apply {
+            text = "※ PCで whisper.cpp のサーバーを起動しておいてください。日本語の発言は訳さずそのまま出ます。\n" +
+                "※ 再生中の音声を暗号化せずにPCへ送ります。自宅など、信頼できるWi-Fiで使ってください。"
+            textSize = 11f
+            typeface = ui.mono
+            setTextColor(Theme.NOTE)
+        }
+        add(ui.button("接続テスト(音声認識)", Theme.PANEL, Theme.CYAN, Theme.CYAN, 15f) {
+            testWhisper(whisperResult) {
+                if (!prefs.getBoolean(Prefs.USE_WHISPER, false)) whisperToggle.performClick()
+            }
+        }, 10)
+        add(whisperResult, 4)
 
         // ---------- 字幕の色(変える場所をプルダウンで選んで、色をタップ) ----------
         section("■ 字幕の色")
@@ -163,7 +215,7 @@ class SettingsActivity : AppCompatActivity() {
             text = "↺ 色を初期設定に戻す"
             textSize = 14f
             typeface = ui.mono
-            setTextColor(Theme.CYAN)
+            setTextColor(Theme.LINK)
             setPadding(0, ui.px(6), 0, 0)
             setOnClickListener { Theme.resetColors(prefs); refresh() }
         }, 8)
@@ -173,17 +225,18 @@ class SettingsActivity : AppCompatActivity() {
         section("■ このアプリについて")
         add(TextView(this).apply {
             text = "ネオン・リンガ v${BuildConfig.VERSION_NAME}\n" +
-                "YouTubeなどの英語音声を、端末内で文字起こしして日本語字幕にします。\n\n" +
+                "YouTubeなどの英語音声を文字起こしして、日本語字幕にします。\n\n" +
                 "使用しているソフトウェア:\n" +
                 "・Vosk 音声認識と英語モデル(Apache License 2.0 / Alpha Cephei)\n" +
                 "・ML Kit 翻訳(Google ML Kit 利用規約)\n" +
+                "・whisper.cpp / Whisper(MIT License、PCで聞き取る場合)\n" +
                 "・JNA(Apache License 2.0)\n" +
                 "・AndroidX(Apache License 2.0)\n\n" +
                 "Gemini・DeepL を使う場合は、各サービスの利用規約に従ってご自身のAPIキーでご利用ください。\n" +
                 "本アプリは YouTube・Google・DeepL とは関係のない個人制作のアプリです。"
             textSize = 11f
             typeface = ui.mono
-            setTextColor(Theme.DIM3)
+            setTextColor(Theme.NOTE)
             setLineSpacing(0f, 1.2f)
         }, 4)
 
@@ -194,6 +247,67 @@ class SettingsActivity : AppCompatActivity() {
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() = close()
         })
+    }
+
+    // 接続テスト:1文を2回訳させる(1回目はモデルの読み込みを含むので、2回目の時間を表示する)
+    private fun testLocal(result: TextView, onSuccess: () -> Unit) {
+        val address = Prefs.cleanAddress(addressInput.text.toString())
+        val model = modelInput.text.toString().trim().ifBlank { Prefs.DEFAULT_LOCAL_MODEL }
+        if (address.isBlank()) { result.text = "PCのアドレスを入力してください"; return }
+        val tone = Prefs.tone(Prefs.of(this))
+        result.text = "接続中…(初回はモデルの読み込みに数十秒かかることがあります)"
+        thread(isDaemon = true) {
+            var ok = false
+            val message = try {
+                val client = LocalLlmClient()
+                client.test(address, model, tone)
+                val start = SystemClock.elapsedRealtime()
+                val ja = client.test(address, model, tone)
+                ok = true
+                "接続できました。ローカルLLMをオンにしました(${SystemClock.elapsedRealtime() - start}ミリ秒)\n$ja"
+            } catch (e: Exception) {
+                "接続できません: ${e.message}"
+            }
+            runOnUiThread {
+                if (isDestroyed) return@runOnUiThread
+                result.text = message
+                if (ok) {
+                    // 使用中の字幕にもすぐ反映されるよう、入力した接続先もここで保存する
+                    Prefs.of(this).edit().putString(Prefs.LOCAL_ADDRESS, address).putString(Prefs.LOCAL_MODEL, model).apply()
+                    onSuccess()
+                }
+            }
+        }
+    }
+
+    // 接続テスト(音声認識):つながったら保存してオンにする
+    private fun testWhisper(result: TextView, onSuccess: () -> Unit) {
+        val typed = Prefs.cleanAddress(whisperInput.text.toString())
+        val address = typed.ifBlank { Prefs.defaultWhisperAddress(Prefs.cleanAddress(addressInput.text.toString())) }
+        if (address.isBlank()) { result.text = "PCのアドレスを入力してください"; return }
+        result.text = "接続中…"
+        thread(isDaemon = true) {
+            var ok = false
+            val message = try {
+                val client = WhisperClient()
+                client.test(address)
+                val start = SystemClock.elapsedRealtime()
+                client.test(address)
+                ok = true
+                "接続できました。PCでの聞き取りをオンにしました(${SystemClock.elapsedRealtime() - start}ミリ秒)"
+            } catch (e: Exception) {
+                "接続できません: ${e.message}"
+            }
+            runOnUiThread {
+                if (isDestroyed) return@runOnUiThread
+                result.text = message
+                if (ok) {
+                    Prefs.of(this).edit().putString(Prefs.WHISPER_ADDRESS, typed)
+                        .putString(Prefs.LOCAL_ADDRESS, Prefs.cleanAddress(addressInput.text.toString())).apply()
+                    onSuccess()
+                }
+            }
+        }
     }
 
     // 閉じる:字幕ウィンドウから開いたときは、YouTubeを前面(全画面)に戻してから閉じる
@@ -213,12 +327,15 @@ class SettingsActivity : AppCompatActivity() {
         CaptionService.setOverlayMinimized?.invoke(true)
     }
 
-    // 画面を離れるときにAPIキーを保存する
+    // 画面を離れるときに入力欄の内容を保存する
     override fun onPause() {
         super.onPause()
         Prefs.of(this).edit()
             .putString(Prefs.DEEPL_KEY, deeplInput.text.toString().trim())
             .putString(Prefs.GEMINI_KEY, geminiInput.text.toString().trim())
+            .putString(Prefs.LOCAL_ADDRESS, Prefs.cleanAddress(addressInput.text.toString()))
+            .putString(Prefs.LOCAL_MODEL, modelInput.text.toString().trim())
+            .putString(Prefs.WHISPER_ADDRESS, Prefs.cleanAddress(whisperInput.text.toString()))
             .apply()
     }
 

@@ -6,3 +6,6 @@ local.properties
 app/src/main/assets/model-en-us/
 # 公開用の署名鍵とパスワード(絶対に公開しない)
 signing/
+
+# 自分用の版だけの部品(公開しない)
+app/src/mine/

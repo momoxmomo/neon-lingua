@@ -5,6 +5,9 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
+// 自分用の版:gradlew assembleRelease -Pmine(app/src/mine があるときだけ。GitHubには入れない)
+val mine = providers.gradleProperty("mine").isPresent && file("src/mine").exists()
+
 android {
     namespace = "com.example.livetranslator"
     compileSdk = 34
@@ -13,8 +16,8 @@ android {
         applicationId = "com.neonlingua.translator"
         minSdk = 29
         targetSdk = 34
-        versionCode = 3
-        versionName = "1.1"
+        versionCode = 7
+        versionName = "1.4"
         ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
     }
 
@@ -32,6 +35,12 @@ android {
         }
     }
     buildFeatures { buildConfig = true }
+    defaultConfig { buildConfigField("boolean", "MINE", "$mine") }
+    if (mine) {
+        sourceSets["main"].java.srcDir("src/mine/java")
+        sourceSets["release"].manifest.srcFile("src/mine/AndroidManifest.xml")
+        sourceSets["debug"].manifest.srcFile("src/mine/AndroidManifest.xml")
+    }
 
     buildTypes {
         release {
@@ -42,8 +51,13 @@ android {
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
+        isCoreLibraryDesugaringEnabled = mine
     }
-    kotlinOptions { jvmTarget = "17" }
+    kotlinOptions {
+        jvmTarget = "17"
+        if (mine) freeCompilerArgs += "-Xskip-metadata-version-check"
+    }
+    if (mine) packaging { resources.excludes += listOf("META-INF/DEPENDENCIES", "META-INF/*.md", "META-INF/LICENSE*", "META-INF/NOTICE*") }
     androidResources {
         noCompress += listOf("mdl", "fst", "int", "conf", "mat", "txt", "dubm", "ie", "stats")
     }
@@ -56,6 +70,13 @@ dependencies {
     implementation("androidx.appcompat:appcompat:1.7.0")
     implementation("androidx.core:core-ktx:1.13.1")
     implementation("androidx.activity:activity-ktx:1.9.1")
+    if (mine) {
+        implementation("com.github.teamnewpipe:NewPipeExtractor:v0.27.2")
+        implementation("androidx.media3:media3-exoplayer:1.4.1")
+        implementation("androidx.media3:media3-exoplayer-hls:1.4.1")
+        implementation("androidx.media3:media3-ui:1.4.1")
+        coreLibraryDesugaring("com.android.tools:desugar_jdk_libs_nio:2.1.5")
+    }
 }
 
 // ビルドしたAPKをデスクトップにコピーする
@@ -73,7 +94,7 @@ tasks.register("copyApkToDesktop") {
     doLast { copyApk("outputs/apk/debug/app-debug.apk", "LiveTranslator.apk") }
 }
 tasks.register("copyReleaseApkToDesktop") {
-    doLast { copyApk("outputs/apk/release/app-release.apk", "NeonLingua-v$appVersion.apk") }
+    doLast { copyApk("outputs/apk/release/app-release.apk", "NeonLingua-v$appVersion${if (mine) "-mine" else ""}.apk") }
 }
 tasks.matching { it.name == "assembleDebug" }.configureEach { finalizedBy("copyApkToDesktop") }
 tasks.matching { it.name == "assembleRelease" }.configureEach { finalizedBy("copyReleaseApkToDesktop") }

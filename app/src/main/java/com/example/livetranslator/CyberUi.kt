@@ -4,6 +4,7 @@ import android.app.Activity
 import android.content.res.ColorStateList
 import android.graphics.Color
 import android.graphics.Typeface
+import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.text.InputType
 import android.text.method.PasswordTransformationMethod
@@ -18,6 +19,7 @@ import android.widget.ArrayAdapter
 import android.widget.SeekBar
 import android.widget.Spinner
 import android.widget.TextView
+import androidx.appcompat.app.AppCompatActivity
 
 // 各画面で共通の、テーマに合わせた部品を作る
 class CyberUi(private val act: Activity) {
@@ -25,27 +27,56 @@ class CyberUi(private val act: Activity) {
     private val dp = act.resources.displayMetrics.density
     fun px(v: Int) = (v * dp).toInt()
 
-    val mono: Typeface = Typeface.MONOSPACE
-    val monoBold: Typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+    val mono: Typeface = if (Theme.pop) Typeface.DEFAULT_BOLD else Typeface.MONOSPACE
+    val monoBold: Typeface = if (Theme.pop) Typeface.DEFAULT_BOLD else Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+    private var cards = 0   // 札の傾きを交互に変えるための番号
     val full = LinearLayout.LayoutParams.MATCH_PARENT
     val wrap = LinearLayout.LayoutParams.WRAP_CONTENT
 
     // 枠付きの背景
-    fun box(fill: Int, stroke: Int, strokeW: Int = 2) = GradientDrawable().apply {
-        setColor(fill); setStroke(px(strokeW), stroke)
+    fun box(fill: Int, stroke: Int, strokeW: Int = 2): Drawable {
+        if (Theme.pop) {
+            val edge = if (stroke == Theme.YELLOW || stroke == Theme.DIM2 || stroke == Theme.BG) stroke else Theme.WHITE
+            return PopCard(dp, if (Color.alpha(fill) == 0) Theme.BG else fill, edge, cards++)
+        }
+        return GradientDrawable().apply { setColor(fill); setStroke(px(strokeW), stroke) }
     }
 
+    // 見出しの小さな札(背景が明るいテーマで文字を読めるようにする)
+    private fun tag(v: TextView, color: Int) = v.apply {
+        if (!Theme.pop) return@apply
+        setTextColor(color)
+        background = PopCard(dp, Theme.BG, Theme.BG, cards++)
+        setPadding(px(12), px(6), px(16), px(8))
+    }
+
+    // 縦に並べるとき、見出しの札だけは文字の幅に合わせる
+    fun addLabel(root: LinearLayout, v: TextView, top: Int) =
+        root.addView(v, LinearLayout.LayoutParams(if (Theme.pop) wrap else full, wrap).apply { topMargin = px(top) })
+
+    // 設定の区切りの見出し
+    fun section(t: String) = tag(TextView(act).apply {
+        text = t
+        textSize = 13f
+        typeface = monoBold
+        setTextColor(Theme.CYAN)
+        setPadding(0, 0, 0, px(2))
+    }, Theme.YELLOW)
+
     // 画面全体(縦に並べる+スクロール)。root に部品を追加していく
-    fun screen(): Pair<ScrollView, LinearLayout> {
-        act.window.statusBarColor = Theme.BG
+    // tiles:大きいタイルを並べる画面か(ペルソナ4風の背景だけが変わる)
+    fun screen(tiles: Boolean = false): Pair<ScrollView, LinearLayout> {
+        // 札を並べる画面では、上のアプリ名のバーを出さない
+        if (Theme.pop) (act as? AppCompatActivity)?.supportActionBar?.hide()
+        act.window.statusBarColor = Theme.BG   // 時計などが読めるよう、どのテーマでも暗い色
         act.window.navigationBarColor = Theme.BG
         val root = LinearLayout(act).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Theme.BG)
+            if (!Theme.pop) setBackgroundColor(Theme.BG)
             setPadding(px(24), px(40), px(24), px(24))
         }
         val scroll = ScrollView(act).apply {
-            setBackgroundColor(Theme.BG)
+            if (Theme.pop) background = PopBackdrop(dp, tiles) else setBackgroundColor(Theme.BG)
             isFillViewport = true
             addView(root)
         }
@@ -54,6 +85,10 @@ class CyberUi(private val act: Activity) {
 
     // タイトル・サブタイトル・区切り線をまとめて追加
     fun header(root: LinearLayout, title: String, subtitle: String) {
+        if (Theme.pop) {
+            root.addView(PopTitle(act, title, subtitle), LinearLayout.LayoutParams(full, wrap).apply { bottomMargin = px(16) })
+            return
+        }
         root.addView(TextView(act).apply {
             text = title
             textSize = 30f
@@ -78,7 +113,7 @@ class CyberUi(private val act: Activity) {
         text = t
         textSize = 12f
         typeface = monoBold
-        setTextColor(Theme.YELLOW)
+        setTextColor(if (Theme.pop) Pop.INK else Theme.YELLOW)
         setPadding(0, px(18), 0, px(4))
     }
 
@@ -89,8 +124,10 @@ class CyberUi(private val act: Activity) {
             textSize = size
             typeface = monoBold
             isAllCaps = false
-            setTextColor(textColor)
-            background = box(fill, stroke, 2)
+            // ペルソナ4風では、いちばん目立たせるボタンを白い札にする
+            val main = Theme.pop && fill == Theme.YELLOW
+            setTextColor(if (main) Pop.ORANGE else textColor)
+            background = if (main) box(Theme.WHITE, Theme.BG) else box(fill, stroke, 2)
             stateListAnimator = null
             setPadding(0, px(14), 0, px(14))
             setOnClickListener { onTap() }
@@ -124,6 +161,20 @@ class CyberUi(private val act: Activity) {
         setOnClickListener { onTap() }
     }
 
+    // 普通の入力欄(アドレスなど)
+    fun textField(hint: String, value: String) = EditText(act).apply {
+        this.hint = hint
+        textSize = 16f
+        typeface = mono
+        setTextColor(Theme.WHITE)
+        setHintTextColor(Theme.DIM)
+        background = box(Theme.PANEL, Theme.RED, 1)
+        setPadding(px(12), px(10), px(12), px(10))
+        setSingleLine()
+        inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+        setText(value)
+    }
+
     // APIキーの入力欄(入力した文字は「*」で隠す)
     fun secretField(hint: String, value: String) = EditText(act).apply {
         this.hint = hint
@@ -143,9 +194,9 @@ class CyberUi(private val act: Activity) {
     fun slider(min: Int, max: Int, value: Int, onChange: (Int, Boolean) -> Unit) = SeekBar(act).apply {
         this.max = max - min
         progress = (value - min).coerceIn(0, max - min)
-        progressTintList = ColorStateList.valueOf(Theme.YELLOW)
-        thumbTintList = ColorStateList.valueOf(Theme.CYAN)
-        progressBackgroundTintList = ColorStateList.valueOf(Theme.RED)
+        progressTintList = ColorStateList.valueOf(if (Theme.pop) Pop.INK else Theme.YELLOW)
+        thumbTintList = ColorStateList.valueOf(if (Theme.pop) Pop.INK else Theme.CYAN)
+        progressBackgroundTintList = ColorStateList.valueOf(if (Theme.pop) Pop.INK else Theme.RED)
         setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
             override fun onProgressChanged(sb: SeekBar, p: Int, fromUser: Boolean) = onChange(p + min, fromUser)
             override fun onStartTrackingTouch(sb: SeekBar) {}
@@ -191,7 +242,7 @@ class CyberUi(private val act: Activity) {
         text = "SYS://LINGUA_CHIP  STATUS: ONLINE"
         textSize = 11f
         typeface = mono
-        setTextColor(Theme.DIM)
+        setTextColor(if (Theme.pop) Pop.INK else Theme.DIM)
         setPadding(0, px(24), 0, 0)
     }
 }

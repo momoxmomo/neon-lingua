@@ -18,6 +18,7 @@ object Theme {
     const val TERMINAL = "terminal"
     const val MATRIX = "matrix"
     const val GHOST = "ghost"
+    const val POP = "pop"
 
     // テーマの一覧(設定画面に並ぶ順)。id → (表示名, 配色)
     val THEMES: Map<String, Pair<String, Palette>> = linkedMapOf(
@@ -61,6 +62,16 @@ object Theme {
             ja = Color.rgb(225, 245, 250), en = Color.rgb(64, 224, 208),
             noiseA = Color.rgb(255, 128, 48), noiseB = Color.rgb(64, 224, 208),
             accent = Color.rgb(255, 128, 48), overlay = Color.rgb(64, 224, 208))),
+        // ペルソナ4風:黄色い背景に虹の帯、傾いた黒い札(絵は Pop.kt。ここの bg は札と字幕の黒)
+        POP to ("ペルソナ4風" to Palette(
+            white = Color.WHITE, cyan = Pop.BLUE,
+            red = Color.rgb(255, 74, 61), yellow = Pop.YELLOW,
+            bg = Pop.INK, panel = Pop.INK,
+            dim = Color.rgb(150, 145, 125), dim2 = Color.rgb(120, 115, 95), dim3 = Color.rgb(190, 185, 165),
+            menuBg = Pop.INK,
+            ja = Color.WHITE, en = Pop.YELLOW,
+            noiseA = Pop.PINK, noiseB = Pop.BLUE,
+            accent = Pop.YELLOW, overlay = Color.rgb(255, 138, 0))),
     )
 
     var name = CYBER
@@ -78,6 +89,10 @@ object Theme {
     val DIM2 get() = palette.dim2        // オフのときの枠
     val DIM3 get() = palette.dim3        // オフのときの文字
     val MENU_BG get() = palette.menuBg   // 字幕メニューのボタン背景
+    val pop get() = name == POP          // 札や背景の絵を使うテーマか
+    val NOTE get() = if (pop) Pop.INK else DIM3    // 背景に直接書く説明文
+    val LINK get() = if (pop) Pop.INK else CYAN    // 背景に直接書くリンク
+    val glow get() = if (pop) 0f else 10f          // 字幕の発光の強さ
     val DIM_WHITE = Color.rgb(150, 150, 150)   // 差し替え前の訳の色
 
     // ---------- 字幕の色(設定画面で変更できる。初期色はテーマごと) ----------

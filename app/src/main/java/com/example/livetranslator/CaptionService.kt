@@ -12,6 +12,7 @@ import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.Typeface
 import android.graphics.drawable.ColorDrawable
+import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.media.AudioAttributes
 import android.media.AudioFormat
@@ -24,6 +25,7 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.SystemClock
+import android.util.Log
 import android.view.GestureDetector
 import android.view.Gravity
 import android.view.MotionEvent
@@ -44,6 +46,8 @@ import org.vosk.Model
 import org.vosk.Recognizer
 import org.vosk.android.StorageService
 import java.util.concurrent.Executors
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.TimeUnit
 import kotlin.math.sqrt
 import kotlin.random.Random
 
@@ -53,6 +57,7 @@ class CaptionService : Service() {
     companion object {
         const val EXTRA_CODE = "code"
         const val EXTRA_DATA = "data"
+        const val EXTRA_DIRECT = "direct" // true:アプリ内の再生画面から音を直接受け取る(画面共有は使わない)
         const val EXTRA_EMBED = "embed"   // true:アプリ内YouTubeの画面の下に字幕を表示する
 
         // アプリ内YouTubeモード:字幕の画面を渡す/終了を知らせる
@@ -65,6 +70,12 @@ class CaptionService : Service() {
         private const val CH_ID = "caption"
         private const val SAMPLE_RATE = 16000
         private const val MAX_WORDS = 22               // 話し続ける配信を区切る語数
+        // PCで聞き取り直すときは早めに区切る(SOFT語を超えたら音の切れ目で、HARD語で必ず)
+        private const val SOFT_WORDS = 9
+        private const val HARD_WORDS = 15
+        private const val RESET = -100
+        private const val MAX_SEGMENT = SAMPLE_RATE * 14   // 1文としてためる音声の上限
+        private const val PRE_ROLL = SAMPLE_RATE * 2       // 話し始めの前に残しておく音声
         private const val MAX_LINES = 10               // 字幕に表示する最大行数
         private const val CONTEXT_LINES = 3            // 翻訳の文脈として渡す直前の英文の数
         private const val SHOW_PARTIAL = true          // 話し中の文字起こしをリアルタイムで表示するか
@@ -73,6 +84,7 @@ class CaptionService : Service() {
 
     private val main = Handler(Looper.getMainLooper())
     private lateinit var prefs: SharedPreferences
+    private var direct = false
     private var embed = false                          // アプリ内YouTubeモードかどうか
 
     // ---------- 音声・認識・翻訳 ----------
@@ -86,20 +98,26 @@ class CaptionService : Service() {
     private val net = Executors.newSingleThreadExecutor()
     private val deepl = DeepLClient()
     private val gemini = GeminiClient()
+    private val local = LocalLlmClient()
+    private val whisper = WhisperClient()
 
     // ---------- 字幕の内容 ----------
     // 1文ぶんの字幕。訳が入れ替わるたびに変換演出を始める
-    private class Line(val en: String) {
+    private class Line(var en: String, val showAt: Long = 0L) {   // showAt:動画のこの時刻になったら出す
+        var shown = false
         var ja = ""
-        var natural = false   // Gemini / DeepL の訳が届いたか
+        var natural = false   // ローカルLLM / Gemini / DeepL の訳が届いたか
         var from = ""         // 演出の開始時の文
         var start = 0L        // 演出の開始時刻
+        var born = 0L         // 最初に画面に出た時刻
+        private val duration get() = if (Theme.pop) PopMotion.WIPE else CyberDecode.DURATION
+        fun entering(now: Long) = Theme.pop && now - born < PopMotion.ENTER
         fun updateJa(newJa: String) {
             from = if (ja.isBlank()) en else ja
             ja = newJa
             start = SystemClock.uptimeMillis()
         }
-        fun morphing(now: Long) = ja.isNotBlank() && start > 0 && now - start < CyberDecode.DURATION
+        fun morphing(now: Long) = ja.isNotBlank() && start > 0 && now - start < duration
     }
     private val history = ArrayDeque<Line>()           // 確定した文
     private val recentEnglish = ArrayDeque<String>()   // 文脈用の直前の英文
@@ -107,11 +125,16 @@ class CaptionService : Service() {
     private var partialEn = ""                         // 話し中の英語
 
     // ---------- 字幕の画面 ----------
-    private class Row(val row: LinearLayout, val bar: View, val ja: TextView, val en: TextView, val noise: NoiseView)
+    private class Row(val row: LinearLayout, val bar: View, val ja: TextView, val en: TextView, val noise: NoiseView,
+                      val texts: LinearLayout, val stack: FrameLayout) {
+        var look = -1   // ペルソナ4風の札の種類(変わったときだけ塗り直す)
+    }
     private val rows = mutableListOf<Row>()
     private val sizedViews = mutableListOf<Pair<TextView, Float>>()   // 文字, 基準サイズ
     private var wm: WindowManager? = null
     private var overlay: LinearLayout? = null
+    private val restyle = mutableListOf<() -> Unit>()   // テーマが変わったときに塗り直す部品
+    private var transparent = false                    // 最小化中で背景を消しているか
     private lateinit var statusView: TextView
     private var applyWindowRatio: ((Float) -> Unit)? = null
 
@@ -121,12 +144,27 @@ class CaptionService : Service() {
         override fun run() {
             renderLines()
             val now = SystemClock.uptimeMillis()
-            if (visibleLines().any { it.morphing(now) }) main.postDelayed(this, 40) else tickerOn = false
+            if (visibleLines().any { it.morphing(now) || (it.born > 0 && it.entering(now)) }) main.postDelayed(this, if (Theme.pop) 16 else 40) else tickerOn = false
         }
     }
     private fun startTicker() {
         if (!tickerOn) { tickerOn = true; main.post(ticker) }
     }
+
+    // 動画の時刻が来た文を出す
+    private val dueCheck = object : Runnable {
+        override fun run() {
+            val now = DirectAudio.clock?.invoke()
+            if (now != null) history.filter { !it.shown && it.showAt <= now }.forEach {
+                it.shown = true
+                if (Log.isLoggable("NLsync", Log.DEBUG)) Log.d("NLsync", "出した at=${it.showAt} 遅れ=${now - it.showAt}ms 訳=${it.natural} ${it.en.ifBlank { it.ja }}")
+                if (it.ja.isNotBlank()) { it.from = it.en.ifBlank { it.ja }; it.start = SystemClock.uptimeMillis() }
+                startTicker()
+            }
+            main.postDelayed(this, 100)
+        }
+    }
+    @Volatile private var chunkAt = 0L
 
     // 設定画面での変更を、表示中の字幕にすぐ反映する
     private val prefListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
@@ -146,17 +184,18 @@ class CaptionService : Service() {
         if (running) return START_NOT_STICKY
         prefs = Prefs.of(this)
         prefs.registerOnSharedPreferenceChangeListener(prefListener)
-        embed = intent?.getBooleanExtra(EXTRA_EMBED, false) ?: false
-        startAsForeground()
+        direct = intent?.getBooleanExtra(EXTRA_DIRECT, false) ?: false
+        embed = direct || intent?.getBooleanExtra(EXTRA_EMBED, false) ?: false
+        if (!direct) startAsForeground()
         showCaptionWindow()
 
         val code = intent?.getIntExtra(EXTRA_CODE, 0) ?: 0
         val data: Intent? = if (Build.VERSION.SDK_INT >= 33)
             intent?.getParcelableExtra(EXTRA_DATA, Intent::class.java)
         else @Suppress("DEPRECATION") intent?.getParcelableExtra(EXTRA_DATA)
-        if (data == null) { stopSelf(); return START_NOT_STICKY }
+        if (data == null && !direct) { stopSelf(); return START_NOT_STICKY }
 
-        projection = getSystemService(MediaProjectionManager::class.java).getMediaProjection(code, data)?.also {
+        if (data != null) projection = getSystemService(MediaProjectionManager::class.java).getMediaProjection(code, data)?.also {
             it.registerCallback(object : MediaProjection.Callback() {
                 override fun onStop() { stopSelf() }
             }, main)
@@ -164,8 +203,9 @@ class CaptionService : Service() {
 
         setStatus("モデルを準備中…")
         prepareTranslator()
+        if (Prefs.useLocal(prefs)) local.warmUp(Prefs.localAddress(prefs), Prefs.localModel(prefs))
         StorageService.unpack(this, "model-en-us", "model",
-            { m -> model = m; startCapture() },
+            { m -> model = m; if (direct) startDirect() else startCapture() },
             { e -> setStatus("音声認識モデルの読み込みに失敗: ${e.message}") })
         return START_NOT_STICKY
     }
@@ -175,6 +215,7 @@ class CaptionService : Service() {
         if (::prefs.isInitialized) prefs.unregisterOnSharedPreferenceChangeListener(prefListener)
         running = false
         main.removeCallbacks(ticker)
+        main.removeCallbacks(dueCheck)
         worker?.join(500)
         audioRecord?.run { try { stop() } catch (_: Exception) {}; release() }
         projection?.stop()
@@ -230,34 +271,76 @@ class CaptionService : Service() {
         }
         audioRecord = record
 
-        val rec = Recognizer(model, SAMPLE_RATE.toFloat())
         running = true
         record.startRecording()
         setStatus("待機中…ライブを再生してください")
+        recognize { record.read(it, 0, it.size) }
+    }
 
+    // アプリ内の再生画面から届く音を使う。動画より先に届くので、訳は時刻が来るまで待たせておく
+    private fun startDirect() {
+        running = true
+        setStatus("字幕の準備ができました")
+        main.post(dueCheck)
+        recognize { buf ->
+            val chunk = DirectAudio.queue.poll(200, TimeUnit.MILLISECONDS) ?: return@recognize 0
+            if (chunk.pcm.isEmpty()) return@recognize RESET
+            chunk.pcm.copyInto(buf)
+            chunkAt = chunk.atMs
+            chunk.pcm.size
+        }
+    }
+
+    private fun recognize(read: (ShortArray) -> Int) {
+        val rec = Recognizer(model, SAMPLE_RATE.toFloat())
         worker = Thread {
+            var speechAt = -1L                        // 今の文を話し始めた時刻(direct のとき)
+            val segment = AudioSegment(MAX_SEGMENT)   // PCで聞き取り直すための音声
+            val slack = if (direct) 4 else 0          // 先読みしているので、少し長い文のまま訳せる
+            var loud = 0.0                            // 今の文の、おおよその声の大きさ
             val buf = ShortArray(SAMPLE_RATE / 10)   // 0.1秒ずつ読む(小さいほど低遅延)
             var silentSince = System.currentTimeMillis()
             var warned = false
             while (running) {
-                val n = record.read(buf, 0, buf.size)
+                val n = read(buf)
+                if (n == RESET) {                     // 再生位置が変わった:前の文を捨てる
+                    rec.reset(); segment.take(); loud = 0.0; speechAt = -1L
+                    main.post { history.clear(); recentEnglish.clear(); renderLines() }
+                }
                 if (n <= 0) continue
+                val usePc = Prefs.useWhisper(prefs)
+                val level = rms(buf, n)
+                segment.add(buf, n)
 
                 // 無音チェック:取り込みを拒否されていると、ずっと無音になる
-                if (rms(buf, n) > 50) {
+                if (level > 50) {
                     silentSince = System.currentTimeMillis(); warned = false
-                } else if (!warned && System.currentTimeMillis() - silentSince > 8000) {
+                } else if (!direct && !warned && System.currentTimeMillis() - silentSince > 8000) {
                     warned = true
                     setStatus("音声が取れていません(再生中ならYouTube側で拒否されている可能性？)")
                 }
 
+                fun finish(text: String) {
+                    val pcm = segment.take()
+                    val at = if (!direct) 0L else DirectAudio.offsetMs + (if (speechAt >= 0) speechAt else chunkAt)
+                    loud = 0.0
+                    speechAt = -1L
+                    onFinal(text, if (usePc) pcm else null, at)
+                }
                 if (rec.acceptWaveForm(buf, n)) {
-                    onFinal(JSONObject(rec.result).optString("text"))
+                    finish(JSONObject(rec.result).optString("text"))
                 } else {
                     val partial = JSONObject(rec.partialResult).optString("partial")
+                    if (partial.isBlank()) segment.keepLast(PRE_ROLL)
+                    else if (speechAt < 0) speechAt = chunkAt - 400   // 認識は少し遅れて始まる
+                    loud = maxOf(loud * 0.98, level)
                     // 切れ目なく話し続ける配信向け:一定の語数で強制的に区切る
-                    if (partial.split(" ").size >= MAX_WORDS) onFinal(JSONObject(rec.finalResult).optString("text"))
-                    else onPartial(partial)
+                    val words = partial.split(" ").size
+                    // 先読みの長さに収まるように、長い文は7秒で区切る
+                    val cut = if (direct && speechAt >= 0 && chunkAt - speechAt > 7000) true else if (usePc) words >= HARD_WORDS + slack || (words >= SOFT_WORDS + slack && level < loud * 0.25) ||
+                        (partial.isNotBlank() && segment.size > MAX_SEGMENT - SAMPLE_RATE)
+                    else words >= MAX_WORDS
+                    if (cut) finish(JSONObject(rec.finalResult).optString("text")) else onPartial(partial)
                 }
             }
             rec.close()
@@ -266,15 +349,20 @@ class CaptionService : Service() {
 
     // 話し中:英語の文字起こしだけをリアルタイムで表示(翻訳は文が確定してから)
     private fun onPartial(text: String) {
-        if (!SHOW_PARTIAL || text.isBlank() || text == lastPartial) return
+        if (direct || !SHOW_PARTIAL || text.isBlank() || text == lastPartial) return
         lastPartial = text
         main.post { partialEn = text; startTicker() }
     }
 
-    private fun onFinal(text: String) {
+    private fun onFinal(text: String, pcm: ShortArray?, showAt: Long) {
         lastPartial = ""
         if (text.isBlank()) return
-        main.post { translateFinal(text) }
+        main.post {
+            // 早送り・巻き戻しの前に聞き取った文は出さない
+            val now = if (direct) DirectAudio.clock?.invoke() else null
+            val stale = now != null && (showAt < now - 6000 || showAt > now + 20_000)
+            if (running && !stale) addLine(text, pcm, showAt)
+        }
     }
 
     private fun rms(b: ShortArray, n: Int): Double {
@@ -299,27 +387,56 @@ class CaptionService : Service() {
         }
     }
 
-    // 確定した文:まずML Kitの訳を出し、Gemini / DeepL の自然な訳が届いたら差し替える
-    private fun translateFinal(text: String) {
-        val line = Line(text)
+    // 確定した文:端末内の聞き取りをすぐ出し、PCの Whisper が使えるなら聞き取り直してから訳す
+    private fun addLine(text: String, pcm: ShortArray?, showAt: Long) {
+        val line = Line(text, showAt)
         history.addLast(line)
-        while (history.size > MAX_LINES) history.removeFirst()
+        while (history.size > MAX_LINES + (if (direct) 12 else 0)) history.removeFirst()
         partialEn = ""
         startTicker()
+        if (pcm == null) { translateLine(line, true); return }
 
-        translator?.takeIf { translatorReady }?.translate(text)?.addOnSuccessListener { ja ->
+        val address = Prefs.whisperAddress(prefs)
+        net.execute {
+            val heard = whisper.transcribe(address, pcm)
+            main.post {
+                if (!running) return@post
+                when {
+                    heard == null -> translateLine(line, true)        // 間に合わない:端末内の聞き取りで訳す
+                    heard.text.isBlank() -> history.remove(line)      // 話し声ではなかった
+                    heard.language == "japanese" -> {                 // 日本語はそのまま出す
+                        line.natural = true
+                        line.updateJa(heard.text)
+                        line.en = ""
+                    }
+                    else -> { line.en = heard.text; translateLine(line, heard.language == "english") }
+                }
+                startTicker()
+            }
+        }
+    }
+
+    // まずML Kitの訳を出し、ローカルLLM / Gemini / DeepL の自然な訳が届いたら差し替える
+    private fun translateLine(line: Line, english: Boolean) {
+        val text = line.en
+        // ML Kit は英語専用
+        if (english) translator?.takeIf { translatorReady }?.translate(text)?.addOnSuccessListener { ja ->
             if (!line.natural) { line.updateJa(ja); startTicker() }
         }
 
-        // 優先順:Gemini(口語に強い)→ DeepL → ML Kit のまま
+        // 優先順:ローカルLLM(PCで動く)→ Gemini(口語に強い)→ DeepL → ML Kit のまま
         // 設定でオフにしたAPIは使わない。直前の英文を文脈として渡す
         val context = recentEnglish.joinToString("\n")
         val gKey = if (prefs.getBoolean(Prefs.USE_GEMINI, true)) Prefs.geminiKey(prefs) else ""
         val dKey = if (prefs.getBoolean(Prefs.USE_DEEPL, true)) Prefs.deeplKey(prefs) else ""
         val tone = Prefs.tone(prefs)
-        if (gKey.isNotBlank() || dKey.isNotBlank()) {
+        val useLocal = Prefs.useLocal(prefs)
+        val address = Prefs.localAddress(prefs)
+        val localModel = Prefs.localModel(prefs)
+        if (useLocal || gKey.isNotBlank() || dKey.isNotBlank()) {
             net.execute {
-                val ja = (if (gKey.isNotBlank()) gemini.translate(gKey, text, context, tone) else null)
+                val ja = (if (useLocal) local.translate(address, localModel, text, context, tone) else null)
+                    ?: (if (gKey.isNotBlank()) gemini.translate(gKey, text, context, tone) else null)
                     ?: (if (dKey.isNotBlank()) deepl.translate(dKey, text, context, tone) else null)
                 if (ja != null) main.post { line.natural = true; line.updateJa(ja); startTicker() }
             }
@@ -335,7 +452,8 @@ class CaptionService : Service() {
     private fun visibleLines(): List<Line> {
         val all = mutableListOf<Line>()
         if (SHOW_PARTIAL && partialEn.isNotBlank()) all.add(Line(partialEn))
-        all.addAll(history.reversed())
+        val now = if (direct) DirectAudio.clock?.invoke() ?: Long.MIN_VALUE else 0L
+        all.addAll(history.filter { !direct || it.shown || it.showAt <= now }.reversed())
         return all.take(MAX_LINES)
     }
 
@@ -351,6 +469,7 @@ class CaptionService : Service() {
                 return@forEachIndexed
             }
             r.row.visibility = View.VISIBLE
+            if (Theme.pop) { renderPop(i, r, line, now); return@forEachIndexed }
             val morphing = line.morphing(now)
             val p = (now - line.start).toFloat() / CyberDecode.DURATION
 
@@ -361,19 +480,19 @@ class CaptionService : Service() {
                 val glitch = Random(now / 120 * 3 + i).nextFloat() < 0.3f && p < 0.8f
                 val dpx = resources.displayMetrics.density
                 r.row.translationX = if (glitch) (if ((now / 120 + i) % 2 == 0L) 9f else -9f) * dpx else 0f
-                r.ja.setShadowLayer(if (glitch) 1f else 10f, if (glitch) -3f * dpx else 0f, 0f,
+                r.ja.setShadowLayer(if (glitch) 1f else Theme.glow, if (glitch) -3f * dpx else 0f, 0f,
                     if (glitch) Theme.overlayNoise else Theme.enColor)
             } else if (r.noise.progress >= 0f) {
                 r.noise.progress = -1f
                 r.noise.invalidate()
                 r.row.translationX = 0f
-                r.ja.setShadowLayer(10f, 0f, 0f, Theme.enColor)
+                r.ja.setShadowLayer(Theme.glow, 0f, 0f, Theme.enColor)
             }
 
             // 原文:変換し終わったら下に小さく出す
             r.en.text = "» " + line.en
             val converted = line.ja.isNotBlank() && (line.from != line.en || !morphing)
-            r.en.visibility = if (SHOW_ORIGINAL_BELOW && converted) View.VISIBLE else View.GONE
+            r.en.visibility = if (SHOW_ORIGINAL_BELOW && converted && line.en.isNotBlank()) View.VISIBLE else View.GONE
 
             // 訳:届くまでは原文のまま → 届いたらその場で訳文へ変換されていく
             r.ja.text = when {
@@ -386,22 +505,91 @@ class CaptionService : Service() {
         if (lines.isNotEmpty()) statusView.visibility = View.GONE
     }
 
+    // ペルソナ4風:傾いた札で飛び込み、5色の帯が横切ると訳に変わる
+    private fun renderPop(i: Int, r: Row, line: Line, now: Long) {
+        val speaking = line.en == partialEn && line.ja.isBlank() && partialEn.isNotBlank()   // 話し中の英語
+        if (line.born == 0L) line.born = if (speaking) 1L else now
+        r.row.translationX = if (Theme.scanlineFx) PopMotion.slide(now - line.born, r.row.width.toFloat()) else 0f
+
+        val p = (now - line.start).toFloat() / PopMotion.WIPE
+        val wiping = line.morphing(now) && Theme.scanlineFx
+        r.noise.progress = if (wiping) p else -1f
+        r.noise.invalidate()
+        val text = if (wiping && p < 0.5f) line.from else line.ja.ifBlank { line.en }
+        if (r.ja.text.toString() != text) r.ja.text = text
+        val done = line.ja.isNotBlank() && !(wiping && p < 0.5f)
+        r.en.text = line.en
+        r.en.visibility = if (SHOW_ORIGINAL_BELOW && done && line.en.isNotBlank()) View.VISIBLE else View.GONE
+
+        // 最新の文は白い札、古い文は黒い札
+        val newest = line === history.lastOrNull { it.born > 0 }
+        val look = if (speaking) 2 else if (newest) 1 else 0
+        if (r.look != look) {
+            r.look = look
+            val color = Pop.ROW_COLORS[i % Pop.ROW_COLORS.size]
+            val dp = resources.displayMetrics.density
+            r.stack.background = when (look) {
+                1 -> PopCard(dp, Color.WHITE, Pop.INK, i)
+                2 -> PopCard(dp, Theme.accent, Pop.INK, i)
+                else -> PopCard(dp, Pop.INK, Color.WHITE, i)
+            }
+            r.ja.setTextColor(if (look == 0) Theme.jaColor else Pop.INK)
+            r.en.setTextColor(if (look == 1) Pop.ORANGE else if (Theme.enColor == Pop.YELLOW) color else Theme.enColor)
+        }
+    }
+
+    // 行の余白や書体をテーマに合わせる
+    private fun shapeRow(r: Row) {
+        val dp = resources.displayMetrics.density
+        fun px(v: Int) = (v * dp).toInt()
+        val pop = Theme.pop
+        r.look = -1
+        r.bar.visibility = if (pop) View.GONE else View.VISIBLE
+        r.row.setPadding(0, px(if (pop) 2 else 5), 0, px(if (pop) 2 else 5))
+        r.row.translationX = 0f
+        r.noise.progress = -1f
+        if (!pop) r.stack.background = null
+        r.texts.setPadding(px(if (pop) 16 else 10), px(if (pop) 7 else 0), px(if (pop) 18 else 0), px(if (pop) 12 else 0))
+        r.en.typeface = if (pop) Typeface.DEFAULT_BOLD else Typeface.MONOSPACE
+        r.en.alpha = if (pop) 1f else 0.85f
+    }
+
     // 色やテーマが変わったとき
     private fun applyColors() {
         Theme.load(prefs)
-        rows.forEach {
-            it.bar.setBackgroundColor(Theme.accent)
+        restyle.forEach { it() }
+        rows.forEachIndexed { i, it ->
+            it.bar.setBackgroundColor(barColor(i))
             it.ja.setTextColor(Theme.jaColor)
-            it.ja.setShadowLayer(10f, 0f, 0f, Theme.enColor)
+            it.ja.setShadowLayer(Theme.glow, 0f, 0f, Theme.enColor)
             it.en.setTextColor(Theme.enColor)
+            shapeRow(it)
         }
-        if (::statusView.isInitialized) statusView.setTextColor(Theme.accent)
+        if (::statusView.isInitialized) styleStatus()
         // 背景もテーマの色に(最小化中で透明のときはそのまま)
-        overlay?.let { o ->
-            if ((o.background as? ColorDrawable)?.color != Color.TRANSPARENT) o.setBackgroundColor(Theme.BG)
-        }
+        overlay?.let { if (!transparent) it.background = windowBackground() }
         renderLines()
     }
+
+    // お知らせの文字(ペルソナ4風では黒い札に載せる)
+    private fun styleStatus() {
+        val pad = (12 * resources.displayMetrics.density).toInt()
+        statusView.setTextColor(Theme.accent)
+        statusView.background = if (Theme.pop) buttonBackground(Color.WHITE, 1) else null
+        if (Theme.pop) statusView.setPadding(pad, pad * 2 / 3, pad * 3 / 2, pad) else statusView.setPadding(0, 0, 0, 0)
+    }
+
+    // 行の左の線。ペルソナ4風では、線の色を変えていなければ行ごとに色を変える
+    private fun barColor(i: Int) =
+        if (Theme.pop && Theme.accent == Pop.YELLOW) Pop.ROW_COLORS[i % Pop.ROW_COLORS.size] else Theme.accent
+
+    private fun windowBackground(): Drawable =
+        if (Theme.pop) PopWindow(resources.displayMetrics.density) else ColorDrawable(Theme.BG)
+
+    // 字幕ウィンドウのボタンの背景
+    private fun buttonBackground(color: Int, seed: Int): Drawable =
+        if (Theme.pop) PopCard(resources.displayMetrics.density, Theme.MENU_BG, color, seed)
+        else GradientDrawable().apply { setColor(Theme.MENU_BG); setStroke(3, color) }
 
     private fun fontScale() = prefs.getFloat(Prefs.FONT_SCALE, 1f)
 
@@ -434,7 +622,7 @@ class CaptionService : Service() {
 
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Theme.BG)   // 透過させない
+            background = windowBackground()   // 透過させない
             setPadding(24, 16, 24, 16)
         }
         // 字幕の中身(最小化のときに丸ごと隠す)
@@ -446,8 +634,9 @@ class CaptionService : Service() {
             sized(this, 16f)
             setTextColor(Theme.accent)
             typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
-            background = GradientDrawable().apply { setColor(Theme.BG); setStroke(3, Theme.accent) }
-            setPadding(24, 12, 24, 12)
+            val style = { background = buttonBackground(Theme.accent, 0); setTextColor(Theme.accent) }
+            style(); restyle.add(style)
+            if (Theme.pop) setPadding(px(12), px(6), px(14), px(9)) else setPadding(24, 12, 24, 12)
             visibility = View.GONE
         }
         box.addView(chip)
@@ -456,7 +645,8 @@ class CaptionService : Service() {
             text = "═══"
             gravity = Gravity.CENTER
             textSize = 14f
-            setTextColor(Theme.accent)
+            val style = { setTextColor(if (Theme.pop) Pop.INK else Theme.accent) }
+            style(); restyle.add(style)
             setPadding(0, 6, 0, 6)
         }
         box.addView(handle, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
@@ -467,19 +657,21 @@ class CaptionService : Service() {
             sized(this, 20f)
             typeface = Typeface.MONOSPACE
         }
+        styleStatus()
         content.addView(statusView)
 
         // ---------- ミニ設定(常に表示) ----------
         var minimized = false
         var setMinimized: (Boolean) -> Unit = {}
-        fun menuButton(label: String, color: Int, onTap: () -> Unit) = TextView(this).apply {
+        fun menuButton(label: String, color: () -> Int, onTap: () -> Unit) = TextView(this).apply {
             text = label
             sized(this, 16f)
-            setTextColor(color)
             typeface = Typeface.DEFAULT_BOLD
             gravity = Gravity.CENTER
-            background = GradientDrawable().apply { setColor(Theme.MENU_BG); setStroke(3, color) }
-            setPadding(24, 12, 24, 12)
+            val seed = label.length
+            val style = { background = buttonBackground(color(), seed); setTextColor(color()) }
+            style(); restyle.add(style)
+            if (Theme.pop) setPadding(px(12), px(6), px(14), px(9)) else setPadding(24, 12, 24, 12)
             setOnClickListener { onTap() }
         }
         fun changeSize(delta: Float) =
@@ -491,16 +683,16 @@ class CaptionService : Service() {
         }
         val gap = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT)
             .apply { marginStart = 16 }
-        menu.addView(menuButton("A−", Theme.CYAN) { changeSize(-0.1f) }, gap)
-        menu.addView(menuButton("A＋", Theme.CYAN) { changeSize(0.1f) }, gap)
-        menu.addView(menuButton("⚙ 設定", Theme.CYAN) {
+        menu.addView(menuButton("A−", { Theme.CYAN }) { changeSize(-0.1f) }, gap)
+        menu.addView(menuButton("A＋", { Theme.CYAN }) { changeSize(0.1f) }, gap)
+        menu.addView(menuButton("⚙ 設定", { Theme.CYAN }) {
             // 開いている間は字幕が最小化され、閉じると元に戻る(SettingsActivity 側で切り替え)
             startActivity(Intent(this, SettingsActivity::class.java)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 .putExtra(SettingsActivity.EXTRA_FROM_OVERLAY, !embed))   // 字幕ウィンドウなら閉じたらYouTubeへ
         }, gap)
-        if (!embed) menu.addView(menuButton("▁ 最小化", Theme.YELLOW) { setMinimized(true) }, gap)
-        menu.addView(menuButton("■ 終了", Theme.RED) {
+        if (!embed) menu.addView(menuButton("▁ 最小化", { Theme.YELLOW }) { setMinimized(true) }, gap)
+        menu.addView(menuButton("■ 終了", { Theme.RED }) {
             stopSelf()
             MainActivity.current?.finishAndRemoveTask()   // アプリの画面が残っていれば閉じる
         }, gap)
@@ -514,11 +706,11 @@ class CaptionService : Service() {
                 setPadding(0, px(5), 0, px(5))
                 visibility = View.GONE
             }
-            val bar = View(this).apply { setBackgroundColor(Theme.accent) }
+            val bar = View(this).apply { setBackgroundColor(barColor(it)) }
             val ja = TextView(this).apply {
                 setTextColor(Theme.jaColor); sized(this, 28f)
                 typeface = Typeface.DEFAULT_BOLD
-                setShadowLayer(10f, 0f, 0f, Theme.enColor)   // ネオンの発光
+                setShadowLayer(Theme.glow, 0f, 0f, Theme.enColor)   // ネオンの発光
             }
             val en = TextView(this).apply {
                 setTextColor(Theme.enColor); sized(this, 20f)
@@ -535,10 +727,10 @@ class CaptionService : Service() {
                 addView(texts)
                 addView(noise, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
             }
-            row.addView(bar, LinearLayout.LayoutParams(px(3), LinearLayout.LayoutParams.MATCH_PARENT))
+            row.addView(bar, LinearLayout.LayoutParams(px(if (Theme.pop) 6 else 3), LinearLayout.LayoutParams.MATCH_PARENT))
             row.addView(stack, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
             content.addView(row)
-            rows.add(Row(row, bar, ja, en, noise))
+            rows.add(Row(row, bar, ja, en, noise, texts, stack).also { r -> shapeRow(r) })
         }
 
         overlay = box
@@ -572,7 +764,8 @@ class CaptionService : Service() {
                 height = if (on) LinearLayout.LayoutParams.WRAP_CONTENT else 0
                 weight = if (on) 0f else 1f
             }
-            box.setBackgroundColor(if (on) Color.TRANSPARENT else Theme.BG)
+            transparent = on
+            box.background = if (on) null else windowBackground()
             box.setPadding(if (on) 0 else 24, if (on) 0 else 16, if (on) 0 else 24, if (on) 0 else 16)
             lp.width = if (on) WindowManager.LayoutParams.WRAP_CONTENT else WindowManager.LayoutParams.MATCH_PARENT
             lp.height = if (on) WindowManager.LayoutParams.WRAP_CONTENT else windowH
@@ -627,4 +820,16 @@ class CaptionService : Service() {
 
         w.addView(box, lp)
     }
+}
+
+// アプリ内の再生画面と字幕サービスの受け渡し(画面共有を使わないモード)
+object DirectAudio {
+    // 16kHz モノラル 0.1秒ぶんの音と、その動画内での時刻。空の pcm は「再生位置が変わった」の印
+    class Chunk(val pcm: ShortArray, val atMs: Long)
+
+    val queue = LinkedBlockingQueue<Chunk>()
+    @Volatile var offsetMs = 0L                 // Chunk の時刻を clock と同じ基準に直す値
+    @Volatile var clock: (() -> Long?)? = null  // 画面に出ている動画の今の時刻(メインスレッドで呼ぶ)
+
+    fun reset() { queue.clear(); queue.add(Chunk(ShortArray(0), 0)) }
 }

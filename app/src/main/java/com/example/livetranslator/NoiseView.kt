@@ -27,6 +27,14 @@ class NoiseView(ctx: Context) : View(ctx) {
 
     override fun onDraw(c: Canvas) {
         if (progress < 0f || progress >= 1f) return
+        if (Theme.pop) {
+            // ペルソナ4風:5色の帯が横切る(札の影の分だけ右下を空ける)
+            c.save()
+            c.clipRect(dp * 3, dp * 3, width - dp * 6, height - dp * 6)
+            PopMotion.wipe(c, paint, width.toFloat(), height.toFloat(), progress)
+            c.restore()
+            return
+        }
         // 終わり際(最後の25%)でノイズがすっと消える
         val fade = ((1f - progress) * 4f).coerceIn(0f, 1f)
         val col = Theme.overlayNoise

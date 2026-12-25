@@ -66,12 +66,12 @@ class MainActivity : AppCompatActivity() {
         current = this
 
         val ui = CyberUi(this)
-        val (scroll, root) = ui.screen()
+        val (scroll, root) = ui.screen(tiles = true)
         ui.header(root, "NEON//LINGUA", "リアルタイム翻訳字幕  EN ▸ JA  v${BuildConfig.VERSION_NAME}")
 
         // 状態表示(ターミナル風)
         info = TextView(this).apply {
-            text = "> 「開始」を押してください"
+            text = if (Theme.pop) "> START か ${if (BuildConfig.MINE) "PIPE" else "TUBE"} を押してください" else "> 「開始」を押してください"
             textSize = 18f
             typeface = ui.mono
             setTextColor(Theme.CYAN)
@@ -83,18 +83,44 @@ class MainActivity : AppCompatActivity() {
         fun add(v: android.view.View, top: Int) =
             root.addView(v, LinearLayout.LayoutParams(ui.full, ui.wrap).apply { topMargin = ui.px(top) })
 
+        if (Theme.pop) {
+            // ペルソナ4風:P4 HOME と同じ大きいタイルを 2×2 に並べる
+            val tiles = listOf(
+                PopTile(this, 1, "START", "字幕を重ねる", PopTile.TALK, Pop.ORANGE, solid = true) to { embedMode = false; startFlow() },
+                // 自分用の版では、TUBE の代わりに字幕を映像に合わせる PIPE を置く
+                if (BuildConfig.MINE) PopTile(this, 2, "PIPE", "アプリ内で見る", PopTile.SCREEN, Pop.GREEN) to { openDirect() }
+                else PopTile(this, 2, "TUBE", "アプリ内で見る", PopTile.TUBE, Theme.RED) to { embedMode = true; startFlow() },
+                PopTile(this, 3, "CONFIG", "詳細設定", PopTile.GEAR, Pop.YELLOW) to
+                    { startActivity(Intent(this, SettingsActivity::class.java)) },
+                PopTile(this, 4, "EXIT", "終了", PopTile.POWER, Pop.BLUE) to { quit() },
+            )
+            tiles.chunked(2).forEach { pair ->
+                val row = LinearLayout(this)
+                pair.forEach { (v, action) ->
+                    v.setOnClickListener { action() }
+                    row.addView(v, LinearLayout.LayoutParams(0, ui.wrap, 1f).apply { setMargins(ui.px(4), 0, ui.px(4), 0) })
+                }
+                add(row, 14)
+            }
+            root.addView(ui.footer())
+            setContentView(scroll)
+            return
+        }
+
         // 開始:YouTubeアプリの上に字幕を重ねる
         add(ui.button("▶ 開始(字幕ウィンドウ)", Theme.YELLOW, Theme.BG, Theme.YELLOW, 20f) {
             embedMode = false; startFlow()
         }, 28)
         // 開始:アプリの中でYouTubeを開き、下に字幕を出す
-        add(ui.button("▶ 開始(アプリ内YouTube)", Color.TRANSPARENT, Theme.YELLOW, Theme.YELLOW, 20f) {
+        if (!BuildConfig.MINE) add(ui.button("▶ 開始(アプリ内YouTube)", Color.TRANSPARENT, Theme.YELLOW, Theme.YELLOW, 20f) {
             embedMode = true; startFlow()
+        }, 12)
+        if (BuildConfig.MINE) add(ui.button("▶ 開始(字幕を映像に合わせる)", Color.TRANSPARENT, Theme.YELLOW, Theme.YELLOW, 20f) {
+            openDirect()
         }, 12)
         // 終了:字幕を止めて、アプリも閉じる
         add(ui.button("■ 終了", Color.TRANSPARENT, Theme.RED, Theme.RED) {
-            stopService(Intent(this, CaptionService::class.java))
-            finishAndRemoveTask()
+            quit()
         }, 12)
         // 詳細設定(APIキー・文字サイズ・色・演出)は別画面
         add(ui.button("⚙ 詳細設定", Color.TRANSPARENT, Theme.CYAN, Theme.CYAN, 18f) {
@@ -103,6 +129,14 @@ class MainActivity : AppCompatActivity() {
 
         root.addView(ui.footer())
         setContentView(scroll)
+    }
+
+    // 自分用の版にだけ入っている再生画面
+    private fun openDirect() = startActivity(Intent().setClassName(this, "com.example.livetranslator.DirectActivity"))
+
+    private fun quit() {
+        stopService(Intent(this, CaptionService::class.java))
+        finishAndRemoveTask()
     }
 
     private fun hasAudioPermission() =
