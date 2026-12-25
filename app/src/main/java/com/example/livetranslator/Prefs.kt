@@ -19,7 +19,7 @@ object Prefs {
     const val WHISPER_ADDRESS = "whisper_address"
     const val FONT_SCALE = "font_scale"       // 字幕の文字サイズ(0.5〜1.5)
     const val WINDOW_RATIO = "window_ratio"   // 字幕ウィンドウの高さ(画面に対する割合)
-    const val SCANLINE_FX = "scanline_fx"     // 変換中の走査線ノイズ
+    const val WINDOW_WIDTH = "window_width"   // 字幕ウィンドウの幅(画面に対する割合。1なら画面いっぱい)
     const val THEME = "theme"                 // 画面のテーマ
     const val TONE = "tone"                   // 訳の口調(0:まじめ 1:ふつう 2:ワル)
 
@@ -42,6 +42,15 @@ object Prefs {
     // 日本語キーボードで全角になった数字・記号を半角に直す
     fun cleanAddress(a: String) =
         Normalizer.normalize(a, Normalizer.Form.NFKC).replace('。', '.').filterNot { it.isWhitespace() }
+
+    // 「192.168.1.10」「192.168.1.10:1234」「http://192.168.1.10:1234/v1」のどれでも「http://ホスト:ポート」にそろえる
+    // (パスは捨てる。ポートが無ければ defaultPort を付ける)
+    fun serverUrl(address: String, defaultPort: Int): String {
+        val a = cleanAddress(address)
+        val scheme = if (a.contains("://")) a.substringBefore("://") else "http"
+        val host = a.substringAfter("://").substringBefore('/').substringBefore('?').substringBefore('#').trimEnd(':')
+        return if (Regex(":\\d+$").containsMatchIn(host)) "$scheme://$host" else "$scheme://$host:$defaultPort"
+    }
 
     // ローカルLLM(最初はオフ。アドレスを入れてオンにすると使う)
     fun localAddress(p: SharedPreferences) = cleanAddress(p.getString(LOCAL_ADDRESS, "").orEmpty())

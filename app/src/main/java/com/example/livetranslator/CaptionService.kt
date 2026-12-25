@@ -64,10 +64,13 @@ class CaptionService : Service() {
         var embeddedView: View? = null
         var onEmbeddedReady: ((View) -> Unit)? = null
         var onStopped: (() -> Unit)? = null
+        var speaker = ""   // 名札に出す名前(アプリ内の再生画面で見ている動画のチャンネル名)
         // 字幕ウィンドウの最小化/元に戻す(設定画面を開いている間は最小化する)
         var setOverlayMinimized: ((Boolean) -> Unit)? = null
 
         private const val CH_ID = "caption"
+        private const val VOSK = "Vosk(端末内)"
+        private const val MLKIT = "ML Kit(端末内)"
         private const val SAMPLE_RATE = 16000
         private const val MAX_WORDS = 22               // 話し続ける配信を区切る語数
         // PCで聞き取り直すときは早めに区切る(SOFT語を超えたら音の切れ目で、HARD語で必ず)
@@ -92,6 +95,7 @@ class CaptionService : Service() {
     private var audioRecord: AudioRecord? = null
     private var worker: Thread? = null
     @Volatile private var running = false
+    private var closed = false                         // 終了したか(準備中に閉じると、準備はあとから終わる)
     private var model: Model? = null
     private var translator: Translator? = null
     @Volatile private var translatorReady = false
@@ -100,6 +104,21 @@ class CaptionService : Service() {
     private val gemini = GeminiClient()
     private val local = LocalLlmClient()
     private val whisper = WhisperClient()
+
+    // ---------- 今使っているもの(一番下の帯に流す。メインスレッドで読み書きする) ----------
+    private var heardBy = "準備中"
+    private var translatedBy = "準備中"
+    private var heardMs = 0L
+    private var translatedMs = 0L
+    private fun engines(): List<Pair<String, String>> {
+        fun sec(ms: Long) = "%.1f秒".format(ms / 1000.0)
+        val speed = listOfNotNull(heardMs.takeIf { it > 0 }?.let { "音声認識 ${sec(it)}" }, translatedMs.takeIf { it > 0 }?.let { "翻訳 ${sec(it)}" })
+        return listOfNotNull("音声認識" to heardBy, "翻訳" to translatedBy,
+            if (speed.isEmpty()) null else "速さ" to speed.joinToString(" / "),
+            "口調" to Prefs.TONE_NAMES[Prefs.tone(prefs)])
+    }
+    private fun heard(by: String, ms: Long) { heardBy = by; heardMs = ms }
+    private fun translated(by: String, ms: Long) { translatedBy = by; translatedMs = ms }
 
     // ---------- 字幕の内容 ----------
     // 1文ぶんの字幕。訳が入れ替わるたびに変換演出を始める
@@ -110,27 +129,30 @@ class CaptionService : Service() {
         var from = ""         // 演出の開始時の文
         var start = 0L        // 演出の開始時刻
         var born = 0L         // 最初に画面に出た時刻
-        private val duration get() = if (Theme.pop) PopMotion.WIPE else CyberDecode.DURATION
+        var no = 0            // 出た順の番号(札の色を交互にする)
+        private val duration get() = if (Theme.pop) Talk.TYPE_MAX else CyberDecode.DURATION
         fun entering(now: Long) = Theme.pop && now - born < PopMotion.ENTER
         fun updateJa(newJa: String) {
             from = if (ja.isBlank()) en else ja
             ja = newJa
             start = SystemClock.uptimeMillis()
         }
-        fun morphing(now: Long) = ja.isNotBlank() && start > 0 && now - start < duration
+        fun morphing(now: Long) = (Theme.fx || Theme.pop) && ja.isNotBlank() && start > 0 && now - start < duration
     }
     private val history = ArrayDeque<Line>()           // 確定した文
     private val recentEnglish = ArrayDeque<String>()   // 文脈用の直前の英文
     private var lastPartial = ""
     private var partialEn = ""                         // 話し中の英語
+    private var lineNo = 0
 
     // ---------- 字幕の画面 ----------
     private class Row(val row: LinearLayout, val bar: View, val ja: TextView, val en: TextView, val noise: NoiseView,
-                      val texts: LinearLayout, val stack: FrameLayout) {
+                      val texts: LinearLayout, val stack: FrameLayout, val arrow: View) {
         var look = -1   // ペルソナ4風の札の種類(変わったときだけ塗り直す)
     }
     private val rows = mutableListOf<Row>()
-    private val sizedViews = mutableListOf<Pair<TextView, Float>>()   // 文字, 基準サイズ
+    private val sizedViews = linkedMapOf<TextView, Float>()   // 文字, 基準サイズ
+    private var nameTag: TalkName? = null
     private var wm: WindowManager? = null
     private var overlay: LinearLayout? = null
     private val restyle = mutableListOf<() -> Unit>()   // テーマが変わったときに塗り直す部品
@@ -170,7 +192,7 @@ class CaptionService : Service() {
     private val prefListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
         when {
             key == null -> {}
-            key.startsWith("color_") || key == Prefs.SCANLINE_FX || key == Prefs.THEME -> main.post { applyColors() }
+            key.startsWith("color_") || key == Prefs.THEME -> main.post { applyColors() }
             key == Prefs.WINDOW_RATIO ->
                 main.post { applyWindowRatio?.invoke(prefs.getFloat(Prefs.WINDOW_RATIO, Prefs.DEFAULT_WINDOW_RATIO)) }
             key == Prefs.FONT_SCALE ->
@@ -201,16 +223,18 @@ class CaptionService : Service() {
             }, main)
         }
 
-        setStatus("モデルを準備中…")
+        setStatus("音声認識モデルを準備中…")
         prepareTranslator()
+        if (Prefs.useWhisper(prefs)) whisper.warmUp(Prefs.whisperAddress(prefs))
         if (Prefs.useLocal(prefs)) local.warmUp(Prefs.localAddress(prefs), Prefs.localModel(prefs))
         StorageService.unpack(this, "model-en-us", "model",
             { m -> model = m; if (direct) startDirect() else startCapture() },
-            { e -> setStatus("音声認識モデルの読み込みに失敗: ${e.message}") })
+            { e -> setStatus("音声認識モデルを読み込めません: ${e.message}") })
         return START_NOT_STICKY
     }
 
     override fun onDestroy() {
+        closed = true
         setOverlayMinimized = null
         if (::prefs.isInitialized) prefs.unregisterOnSharedPreferenceChangeListener(prefListener)
         running = false
@@ -220,8 +244,10 @@ class CaptionService : Service() {
         audioRecord?.run { try { stop() } catch (_: Exception) {}; release() }
         projection?.stop()
         net.shutdownNow()
+        translatorReady = false
         translator?.close()
         model?.close()
+        model = null
         overlay?.let {
             if (embed) (it.parent as? ViewGroup)?.removeView(it)
             else try { wm?.removeView(it) } catch (_: Exception) {}
@@ -234,10 +260,10 @@ class CaptionService : Service() {
     // 通知(フォアグラウンドサービスに必須)
     private fun startAsForeground() {
         val nm = getSystemService(NotificationManager::class.java)
-        nm.createNotificationChannel(NotificationChannel(CH_ID, "ライブ翻訳", NotificationManager.IMPORTANCE_LOW))
+        nm.createNotificationChannel(NotificationChannel(CH_ID, "字幕", NotificationManager.IMPORTANCE_LOW))
         val notif = Notification.Builder(this, CH_ID)
-            .setContentTitle("ライブ翻訳字幕を表示中")
-            .setContentText("終了するには字幕の「■ 終了」")
+            .setContentTitle("字幕を表示中")
+            .setContentText("ENDを押すと終了します")
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
             .build()
         startForeground(1, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
@@ -248,7 +274,8 @@ class CaptionService : Service() {
     // =====================================================================
     @SuppressLint("MissingPermission")
     private fun startCapture() {
-        val proj = projection ?: run { setStatus("取り込みの許可が無効になりました"); return }
+        if (closed) { model?.close(); return }
+        val proj = projection ?: run { setStatus("音声の取り込みの許可が無効になりました"); return }
         val config = AudioPlaybackCaptureConfiguration.Builder(proj)
             .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
             .addMatchingUsage(AudioAttributes.USAGE_GAME)
@@ -273,12 +300,13 @@ class CaptionService : Service() {
 
         running = true
         record.startRecording()
-        setStatus("待機中…ライブを再生してください")
+        setStatus("待機中…動画かライブを再生してください")
         recognize { record.read(it, 0, it.size) }
     }
 
     // アプリ内の再生画面から届く音を使う。動画より先に届くので、訳は時刻が来るまで待たせておく
     private fun startDirect() {
+        if (closed) { model?.close(); return }
         running = true
         setStatus("字幕の準備ができました")
         main.post(dueCheck)
@@ -317,7 +345,7 @@ class CaptionService : Service() {
                     silentSince = System.currentTimeMillis(); warned = false
                 } else if (!direct && !warned && System.currentTimeMillis() - silentSince > 8000) {
                     warned = true
-                    setStatus("音声が取れていません(再生中ならYouTube側で拒否されている可能性？)")
+                    setStatus("音声を取り込めません(再生中なら、YouTube側が許可していない可能性があります)")
                 }
 
                 fun finish(text: String) {
@@ -383,7 +411,7 @@ class CaptionService : Service() {
         translator = Translation.getClient(opts).also { t ->
             t.downloadModelIfNeeded(DownloadConditions.Builder().build())
                 .addOnSuccessListener { translatorReady = true }
-                .addOnFailureListener { setStatus("翻訳モデルのダウンロードに失敗: ${it.message}") }
+                .addOnFailureListener { setStatus("翻訳モデルをダウンロードできません: ${it.message}") }
         }
     }
 
@@ -394,13 +422,16 @@ class CaptionService : Service() {
         while (history.size > MAX_LINES + (if (direct) 12 else 0)) history.removeFirst()
         partialEn = ""
         startTicker()
-        if (pcm == null) { translateLine(line, true); return }
+        if (pcm == null) { heard(VOSK, 0); translateLine(line, true); return }
 
         val address = Prefs.whisperAddress(prefs)
         net.execute {
-            val heard = whisper.transcribe(address, pcm)
+            val began = SystemClock.elapsedRealtime()
+            val heard = whisper.transcribe(address, pcm, direct)
+            val ms = SystemClock.elapsedRealtime() - began
             main.post {
                 if (!running) return@post
+                if (heard == null) heard("$VOSK ※Whisperは応答なし", 0) else heard("Whisper(PC)", ms)
                 when {
                     heard == null -> translateLine(line, true)        // 間に合わない:端末内の聞き取りで訳す
                     heard.text.isBlank() -> history.remove(line)      // 話し声ではなかった
@@ -435,12 +466,18 @@ class CaptionService : Service() {
         val localModel = Prefs.localModel(prefs)
         if (useLocal || gKey.isNotBlank() || dKey.isNotBlank()) {
             net.execute {
-                val ja = (if (useLocal) local.translate(address, localModel, text, context, tone) else null)
-                    ?: (if (gKey.isNotBlank()) gemini.translate(gKey, text, context, tone) else null)
-                    ?: (if (dKey.isNotBlank()) deepl.translate(dKey, text, context, tone) else null)
-                if (ja != null) main.post { line.natural = true; line.updateJa(ja); startTicker() }
+                val began = SystemClock.elapsedRealtime()
+                var by = ""
+                val ja = (if (useLocal) local.translate(address, localModel, text, context, tone)?.also { by = "${localModel.substringAfterLast('/').removeSuffix(".gguf")}(PC)" } else null)
+                    ?: (if (gKey.isNotBlank()) gemini.translate(gKey, text, context, tone)?.also { by = "${GeminiClient.MODEL}(ネット)" } else null)
+                    ?: (if (dKey.isNotBlank()) deepl.translate(dKey, text, context, tone)?.also { by = "DeepL(ネット)" } else null)
+                val ms = SystemClock.elapsedRealtime() - began
+                main.post {
+                    if (ja != null) { translated(by, ms); line.natural = true; line.updateJa(ja); startTicker() }
+                    else translated("$MLKIT ※" + (if (useLocal) "ローカルLLM" else "翻訳API") + "は応答なし", 0)
+                }
             }
-        }
+        } else translated(MLKIT, 0)
         recentEnglish.addLast(text)
         while (recentEnglish.size > CONTEXT_LINES) recentEnglish.removeFirst()
     }
@@ -469,12 +506,12 @@ class CaptionService : Service() {
                 return@forEachIndexed
             }
             r.row.visibility = View.VISIBLE
-            if (Theme.pop) { renderPop(i, r, line, now); return@forEachIndexed }
+            if (Theme.pop) { renderPop(i, r, line, now, now - lines[0].born); return@forEachIndexed }
             val morphing = line.morphing(now)
             val p = (now - line.start).toFloat() / CyberDecode.DURATION
 
             // 変換中だけノイズを重ね、ときどき行を横にずらして残像を出す
-            if (morphing && Theme.scanlineFx) {
+            if (morphing) {
                 r.noise.progress = p
                 r.noise.invalidate()
                 val glitch = Random(now / 120 * 3 + i).nextFloat() < 0.3f && p < 0.8f
@@ -503,54 +540,83 @@ class CaptionService : Service() {
             }
         }
         if (lines.isNotEmpty()) statusView.visibility = View.GONE
+        nameTag?.apply {
+            visibility = if (Theme.pop && lines.isNotEmpty()) View.VISIBLE else View.GONE
+            text = speaker.takeIf { direct && it.isNotBlank() } ?: "CAPTION"
+        }
     }
 
-    // ペルソナ4風:傾いた札で飛び込み、5色の帯が横切ると訳に変わる
-    private fun renderPop(i: Int, r: Row, line: Line, now: Long) {
+    // ペルソナ風:最新の文は吹き出しに1文字ずつ、前の文は互い違いの札。札の訳が変わるときは5色の帯が横切る
+    private fun renderPop(i: Int, r: Row, line: Line, now: Long, newestAge: Long) {
+        val dp = resources.displayMetrics.density
         val speaking = line.en == partialEn && line.ja.isBlank() && partialEn.isNotBlank()   // 話し中の英語
-        if (line.born == 0L) line.born = if (speaking) 1L else now
-        r.row.translationX = if (Theme.scanlineFx) PopMotion.slide(now - line.born, r.row.width.toFloat()) else 0f
+        if (line.born == 0L) { line.born = if (speaking) 1L else now; if (!speaking) line.no = lineNo++ }
+        val balloon = i == 0
+        r.row.translationX = if (balloon) PopMotion.slide(now - line.born, r.row.width.toFloat()) else 0f
+        // 吹き出しから押し出された札は、上から降りてくる
+        val drop = if (i == 1) (newestAge.toFloat() / PopMotion.ENTER).coerceIn(0f, 1f) else 1f
+        r.row.translationY = (drop - 1f) * dp * 44
+        r.row.alpha = drop
 
-        val p = (now - line.start).toFloat() / PopMotion.WIPE
-        val wiping = line.morphing(now) && Theme.scanlineFx
-        r.noise.progress = if (wiping) p else -1f
+        val age = now - line.start
+        val wiping = !balloon && line.ja.isNotBlank() && line.start > 0 && age < PopMotion.WIPE
+        r.noise.progress = if (wiping) age.toFloat() / PopMotion.WIPE else -1f
         r.noise.invalidate()
-        val text = if (wiping && p < 0.5f) line.from else line.ja.ifBlank { line.en }
-        if (r.ja.text.toString() != text) r.ja.text = text
-        val done = line.ja.isNotBlank() && !(wiping && p < 0.5f)
+        val before = wiping && age < PopMotion.WIPE / 2
+        val text: CharSequence = when {
+            before -> line.from
+            line.ja.isBlank() -> line.en
+            balloon -> Talk.typed(line.from, line.ja, age)
+            else -> line.ja
+        }
+        if (text !is String || r.ja.text !is String || r.ja.text.toString() != text) r.ja.text = text
         r.en.text = line.en
-        r.en.visibility = if (SHOW_ORIGINAL_BELOW && done && line.en.isNotBlank()) View.VISIBLE else View.GONE
+        r.en.visibility = if (SHOW_ORIGINAL_BELOW && line.ja.isNotBlank() && !before && line.en.isNotBlank()) View.VISIBLE else View.GONE
 
-        // 最新の文は白い札、古い文は黒い札
-        val newest = line === history.lastOrNull { it.born > 0 }
-        val look = if (speaking) 2 else if (newest) 1 else 0
+        val look = if (balloon) 2 else line.no % 2
         if (r.look != look) {
             r.look = look
-            val color = Pop.ROW_COLORS[i % Pop.ROW_COLORS.size]
-            val dp = resources.displayMetrics.density
             r.stack.background = when (look) {
-                1 -> PopCard(dp, Color.WHITE, Pop.INK, i)
-                2 -> PopCard(dp, Theme.accent, Pop.INK, i)
-                else -> PopCard(dp, Pop.INK, Color.WHITE, i)
+                2 -> TalkBalloon(dp, Theme.accent)
+                1 -> TalkSlip(dp, Color.WHITE)
+                else -> TalkSlip(dp, Pop.INK)
             }
             r.ja.setTextColor(if (look == 0) Theme.jaColor else Pop.INK)
-            r.en.setTextColor(if (look == 1) Pop.ORANGE else if (Theme.enColor == Pop.YELLOW) color else Theme.enColor)
+            r.en.setTextColor(when (look) { 2 -> Talk.EN_ON_YELLOW; 1 -> Talk.EN_ON_WHITE; else -> Theme.enColor })
+            if (!balloon) r.stack.layoutParams = (r.stack.layoutParams as LinearLayout.LayoutParams)
+                .apply { marginStart = (dp * if (look == 1) 38 else 12).toInt() }
         }
     }
 
     // 行の余白や書体をテーマに合わせる
-    private fun shapeRow(r: Row) {
+    private fun shapeRow(i: Int, r: Row) {
         val dp = resources.displayMetrics.density
         fun px(v: Int) = (v * dp).toInt()
         val pop = Theme.pop
+        val balloon = pop && i == 0
+        val slip = pop && i > 0
+        val wide = resources.configuration.smallestScreenWidthDp >= 600
         r.look = -1
-        r.bar.visibility = if (pop) View.GONE else View.VISIBLE
-        r.row.setPadding(0, px(if (pop) 2 else 5), 0, px(if (pop) 2 else 5))
-        r.row.translationX = 0f
+        r.bar.visibility = if (pop || Theme.fx) View.GONE else View.VISIBLE
+        r.row.setPadding(0, px(if (balloon) 0 else if (pop) 3 else 5), 0, px(if (balloon) 5 else if (pop) 3 else 5))
+        r.row.translationX = 0f; r.row.translationY = 0f; r.row.alpha = 1f
         r.noise.progress = -1f
-        if (!pop) r.stack.background = null
-        r.texts.setPadding(px(if (pop) 16 else 10), px(if (pop) 7 else 0), px(if (pop) 18 else 0), px(if (pop) 12 else 0))
-        r.en.typeface = if (pop) Typeface.DEFAULT_BOLD else Typeface.MONOSPACE
+        // サイバーパンクは1文ずつパネルに載せ、最新の文だけ枠を光らせる
+        if (!pop) r.stack.background = if (Theme.fx) CyberPanel(dp, Theme.PANEL, if (i == 0) Theme.accent else Theme.DIM2, dp * if (i == 0) 1.5f else 1f) else null
+        // 札は文の長さに合わせ、それ以外は横幅いっぱい
+        r.stack.layoutParams = LinearLayout.LayoutParams(if (slip) LinearLayout.LayoutParams.WRAP_CONTENT else 0,
+            LinearLayout.LayoutParams.WRAP_CONTENT, if (slip) 0f else 1f)
+        when {
+            balloon -> r.texts.setPadding(px(42), px(24), px(48), px(20))
+            slip -> r.texts.setPadding(px(14), px(6), px(22), px(9))
+            Theme.fx -> r.texts.setPadding(px(16), px(6), px(16), px(8))
+            else -> r.texts.setPadding(px(10), 0, 0, 0)
+        }
+        r.texts.rotation = if (balloon) -0.8f else 0f
+        r.arrow.visibility = if (balloon) View.VISIBLE else View.GONE
+        sized(r.ja, if (!pop) 28f else if (balloon) { if (wide) 28f else 22f } else if (wide) 19f else 16f)
+        sized(r.en, if (!pop) 20f else if (balloon) { if (wide) 18f else 15f } else if (wide) 14f else 12f)
+        r.en.typeface = if (pop) Typeface.DEFAULT_BOLD else if (Theme.fx) Typeface.MONOSPACE else Typeface.DEFAULT
         r.en.alpha = if (pop) 1f else 0.85f
     }
 
@@ -563,7 +629,7 @@ class CaptionService : Service() {
             it.ja.setTextColor(Theme.jaColor)
             it.ja.setShadowLayer(Theme.glow, 0f, 0f, Theme.enColor)
             it.en.setTextColor(Theme.enColor)
-            shapeRow(it)
+            shapeRow(i, it)
         }
         if (::statusView.isInitialized) styleStatus()
         // 背景もテーマの色に(最小化中で透明のときはそのまま)
@@ -584,18 +650,26 @@ class CaptionService : Service() {
         if (Theme.pop && Theme.accent == Pop.YELLOW) Pop.ROW_COLORS[i % Pop.ROW_COLORS.size] else Theme.accent
 
     private fun windowBackground(): Drawable =
-        if (Theme.pop) PopWindow(resources.displayMetrics.density) else ColorDrawable(Theme.BG)
+        if (Theme.pop) TalkBackdrop(resources.displayMetrics.density)
+        else if (Theme.fx) CyberBackdrop(resources.displayMetrics.density, 0f) else ColorDrawable(Theme.BG)
 
     // 字幕ウィンドウのボタンの背景
     private fun buttonBackground(color: Int, seed: Int): Drawable =
         if (Theme.pop) PopCard(resources.displayMetrics.density, Theme.MENU_BG, color, seed)
-        else GradientDrawable().apply { setColor(Theme.MENU_BG); setStroke(3, color) }
+        else if (Theme.fx) CyberPanel(resources.displayMetrics.density, Theme.MENU_BG, color, resources.displayMetrics.density * 1.3f)
+        else GradientDrawable().apply { setColor(Theme.MENU_BG); setStroke(3, color); if (!Theme.fx) cornerRadius = 6 * resources.displayMetrics.density }
+
+    private var onScreenChanged: (() -> Unit)? = null
+    override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
+        super.onConfigurationChanged(newConfig)
+        if (!closed) onScreenChanged?.invoke()
+    }
 
     private fun fontScale() = prefs.getFloat(Prefs.FONT_SCALE, 1f)
 
     // 文字サイズを設定に合わせる(あとで変わったときのために覚えておく)
     private fun sized(v: TextView, base: Float): TextView {
-        sizedViews.add(v to base)
+        sizedViews[v] = base
         v.textSize = base * fontScale()
         return v
     }
@@ -626,36 +700,43 @@ class CaptionService : Service() {
             setPadding(24, 16, 24, 16)
         }
         // 字幕の中身(最小化のときに丸ごと隠す)
-        val content = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val content = CaptionColumn(this)
         box.addView(content, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
+        // 今使っている音声認識や翻訳が流れる帯
+        val engineBar = EngineTicker(this) { engines() }
+        box.addView(engineBar, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
+            .apply { topMargin = px(4) })
         // 最小化したときに出る小さなチップ(タップで元に戻す)
         val chip = TextView(this).apply {
-            text = "◤ 字幕"
+            text = "CAPTION"
             sized(this, 16f)
             setTextColor(Theme.accent)
-            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+            typeface = Typeface.DEFAULT_BOLD
             val style = { background = buttonBackground(Theme.accent, 0); setTextColor(Theme.accent) }
             style(); restyle.add(style)
             if (Theme.pop) setPadding(px(12), px(6), px(14), px(9)) else setPadding(24, 12, 24, 12)
             visibility = View.GONE
         }
         box.addView(chip)
-        // 高さを変えるつまみ(一番下)
-        val handle = TextView(this).apply {
-            text = "═══"
-            gravity = Gravity.CENTER
-            textSize = 14f
-            val style = { setTextColor(if (Theme.pop) Pop.INK else Theme.accent) }
-            style(); restyle.add(style)
-            setPadding(0, 6, 0, 6)
+        // 大きさを変えるつまみ(一番下。中央は高さだけ、右下の角は幅と高さ)
+        val grip = ResizeGrip(this, corner = false)
+        val corner = ResizeGrip(this, corner = true)
+        val handle = FrameLayout(this).apply {
+            addView(grip, FrameLayout.LayoutParams(px(96), px(30), Gravity.CENTER))
+            addView(corner, FrameLayout.LayoutParams(px(56), px(38), Gravity.BOTTOM or Gravity.END))
+            listOf(grip, corner).forEach { g ->
+                val style = { g.background = buttonBackground(Theme.accent, 0); g.invalidate() }
+                style(); restyle.add(style)
+            }
         }
-        box.addView(handle, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+        box.addView(handle, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
+            .apply { topMargin = px(4) })
 
         // お知らせ(準備中・エラーなど)
         statusView = TextView(this).apply {
-            setTextColor(Theme.accent); text = "▶ 準備中…"
+            setTextColor(Theme.accent); text = "準備中…"
             sized(this, 20f)
-            typeface = Typeface.MONOSPACE
+            typeface = if (Theme.pop) Typeface.DEFAULT_BOLD else if (Theme.fx) Typeface.MONOSPACE else Typeface.DEFAULT
         }
         styleStatus()
         content.addView(statusView)
@@ -668,8 +749,7 @@ class CaptionService : Service() {
             sized(this, 16f)
             typeface = Typeface.DEFAULT_BOLD
             gravity = Gravity.CENTER
-            val seed = label.length
-            val style = { background = buttonBackground(color(), seed); setTextColor(color()) }
+            val style = { background = buttonBackground(color(), 0); setTextColor(color()) }
             style(); restyle.add(style)
             if (Theme.pop) setPadding(px(12), px(6), px(14), px(9)) else setPadding(24, 12, 24, 12)
             setOnClickListener { onTap() }
@@ -678,26 +758,62 @@ class CaptionService : Service() {
             prefs.edit().putFloat(Prefs.FONT_SCALE, (fontScale() + delta).coerceIn(0.5f, 1.5f)).apply()
         val menu = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.END
+            gravity = Gravity.CENTER_VERTICAL
             setPadding(0, 8, 0, 8)
         }
-        val gap = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT)
-            .apply { marginStart = 16 }
-        menu.addView(menuButton("A−", { Theme.CYAN }) { changeSize(-0.1f) }, gap)
-        menu.addView(menuButton("A＋", { Theme.CYAN }) { changeSize(0.1f) }, gap)
-        menu.addView(menuButton("⚙ 設定", { Theme.CYAN }) {
+        // 狭いスマホでも END まで見えるよう、少し小さくする
+        val narrow = resources.configuration.smallestScreenWidthDp < 600
+        val between = if (narrow) px(3) else 16
+        // 英字のボタン。テーマで形が違うので両方を置き、使うほうだけを見せる
+        fun word(label: String, pop: Int, color: () -> Int, onTap: () -> Unit) {
+            val a = PopWord(this, label, false, tall = if (narrow) 34 else 40, color = pop).apply { setOnClickListener { onTap() } }
+            val b = menuButton(label, color, onTap)
+            val style = {
+                a.visibility = if (Theme.pop) View.VISIBLE else View.GONE
+                b.visibility = if (Theme.pop) View.GONE else View.VISIBLE
+            }
+            style(); restyle.add(style)
+            for (v in listOf(a, b)) menu.addView(v, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT)
+                .apply { marginStart = between })
+        }
+        // 文字の大きさ:小さい A と大きい A。ボタン自体は同じ大きさで、文字の拡大率にも左右されない
+        fun sizeButton(sign: String, letter: Int, note: String, delta: Float) = TextView(this).apply {
+            text = android.text.SpannableString("A$sign").apply {
+                setSpan(android.text.style.AbsoluteSizeSpan(letter, true), 0, 1, 0)
+                setSpan(android.text.style.AbsoluteSizeSpan(15, true), 1, 2, 0)
+            }
+            contentDescription = note
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            includeFontPadding = false
+            val style = { background = buttonBackground(Theme.CYAN, 0); setTextColor(Theme.CYAN) }
+            style(); restyle.add(style)
+            setPadding(0, 0, 0, 0)
+            setOnClickListener { changeSize(delta) }
+        }
+        fun sizeGap() = LinearLayout.LayoutParams(px(if (narrow) 47 else 58), px(if (narrow) 38 else 42)).apply { marginStart = between }
+        menu.addView(sizeButton("−", 12, "文字を小さく", -0.1f), sizeGap())
+        menu.addView(sizeButton("+", if (narrow) 25 else 28, "文字を大きく", 0.1f), sizeGap())
+        word("CONFIG", Pop.BLUE, { Theme.CYAN }) {
             // 開いている間は字幕が最小化され、閉じると元に戻る(SettingsActivity 側で切り替え)
             startActivity(Intent(this, SettingsActivity::class.java)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 .putExtra(SettingsActivity.EXTRA_FROM_OVERLAY, !embed))   // 字幕ウィンドウなら閉じたらYouTubeへ
-        }, gap)
-        if (!embed) menu.addView(menuButton("▁ 最小化", { Theme.YELLOW }) { setMinimized(true) }, gap)
-        menu.addView(menuButton("■ 終了", { Theme.RED }) {
+        }
+        if (!embed) word("MINI", Pop.YELLOW, { Theme.YELLOW }) { setMinimized(true) }
+        // アプリ内の再生画面には、上に END がある
+        if (!direct) word("END", END_RED, { Theme.RED }) {
             stopSelf()
             MainActivity.current?.finishAndRemoveTask()   // アプリの画面が残っていれば閉じる
-        }, gap)
+        }
         // 幅の狭いスマホでは横にスクロールできる
         content.addView(HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false; addView(menu) })
+
+        // 吹き出しに重ねる名札(ペルソナ風だけ)
+        val chipSize = px(if (resources.configuration.smallestScreenWidthDp >= 600) 27 else 22)
+        nameTag = TalkName(this, chipSize.toFloat()).apply { visibility = View.GONE; translationZ = 1f }
+        content.addView(nameTag, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
+            .apply { marginStart = px(18); bottomMargin = -chipSize * 3 / 4 })
 
         // ---------- 字幕の行(縦ライン+訳+原文、変換中はノイズを重ねる) ----------
         repeat(MAX_LINES) {
@@ -723,14 +839,17 @@ class CaptionService : Service() {
                 addView(ja); addView(en)
             }
             val noise = NoiseView(this)
+            val arrow = TalkArrow(this)
             val stack = FrameLayout(this).apply {
                 addView(texts)
+                addView(arrow, FrameLayout.LayoutParams(px(26), px(24), Gravity.BOTTOM or Gravity.END).apply { marginEnd = px(18); bottomMargin = px(10) })
                 addView(noise, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
             }
             row.addView(bar, LinearLayout.LayoutParams(px(if (Theme.pop) 6 else 3), LinearLayout.LayoutParams.MATCH_PARENT))
             row.addView(stack, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
             content.addView(row)
-            rows.add(Row(row, bar, ja, en, noise, texts, stack).also { r -> shapeRow(r) })
+            rows.add(Row(row, bar, ja, en, noise, texts, stack, arrow).also { r -> shapeRow(it, r) })
+            if (it == 0) content.always = row
         }
 
         overlay = box
@@ -742,23 +861,45 @@ class CaptionService : Service() {
             return
         }
 
-        // ---------- 浮かぶウィンドウ(位置・高さ・最小化) ----------
+        // ---------- 浮かぶウィンドウ(位置・大きさ・最小化) ----------
         // 高さは画面に対する割合。収まらない古い行は下からはみ出して見えなくなる
-        val screenH = resources.displayMetrics.heightPixels
+        var screenW = resources.displayMetrics.widthPixels
+        var screenH = resources.displayMetrics.heightPixels
+        val full = WindowManager.LayoutParams.MATCH_PARENT
+        // 幅は画面いっぱいか、画面に対する割合
+        fun savedWidth(): Int {
+            val r = prefs.getFloat(Prefs.WINDOW_WIDTH, 1f)
+            return if (r >= 0.98f) full else maxOf((screenW * r).toInt(), minOf(px(280), screenW))
+        }
+        var windowW = savedWidth()
+        fun frame() {   // どのアプリの上でも境目がわかるように、濃い枠で囲む
+            box.foreground = if (minimized || !(Theme.pop || Theme.fx)) null
+                else if (Theme.fx) GradientDrawable().apply { setColor(Color.TRANSPARENT); setStroke(px(2), Theme.accent) }
+                else GradientDrawable().apply { setColor(Color.TRANSPARENT); setStroke(px(4), Pop.INK) }
+        }
+        frame(); restyle.add { frame() }
         var windowH = (screenH * prefs.getFloat(Prefs.WINDOW_RATIO, Prefs.DEFAULT_WINDOW_RATIO)).toInt()
         val lp = WindowManager.LayoutParams(
-            WindowManager.LayoutParams.MATCH_PARENT, windowH,
+            windowW, windowH,
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
             PixelFormat.TRANSLUCENT
         ).apply { gravity = Gravity.TOP or Gravity.START; y = minOf(600, screenH - windowH) }
         fun relayout() = w.updateViewLayout(box, lp)
+        // 画面の外へ出て、つかめなくなるのを防ぐ
+        fun keepInside() {
+            lp.x = if (minimized || windowW == full) 0 else lp.x.coerceIn(0, maxOf(0, screenW - windowW))
+            lp.y = lp.y.coerceIn(0, maxOf(0, screenH - px(120)))
+        }
 
         // 最小化:字幕を隠して、右上に小さなチップだけを出す(翻訳は裏で続ける)
+        var openX = 0   // 最小化する前の横の位置
         setMinimized = { on ->
+            if (on && !minimized) openX = lp.x
             minimized = on
             content.visibility = if (on) View.GONE else View.VISIBLE
             chip.visibility = if (on) View.VISIBLE else View.GONE
+            engineBar.visibility = if (on) View.GONE else View.VISIBLE
             handle.visibility = if (on) View.GONE else View.VISIBLE
             (content.layoutParams as LinearLayout.LayoutParams).apply {
                 height = if (on) LinearLayout.LayoutParams.WRAP_CONTENT else 0
@@ -767,9 +908,11 @@ class CaptionService : Service() {
             transparent = on
             box.background = if (on) null else windowBackground()
             box.setPadding(if (on) 0 else 24, if (on) 0 else 16, if (on) 0 else 24, if (on) 0 else 16)
-            lp.width = if (on) WindowManager.LayoutParams.WRAP_CONTENT else WindowManager.LayoutParams.MATCH_PARENT
+            lp.width = if (on) WindowManager.LayoutParams.WRAP_CONTENT else windowW
             lp.height = if (on) WindowManager.LayoutParams.WRAP_CONTENT else windowH
             lp.gravity = if (on) Gravity.TOP or Gravity.END else Gravity.TOP or Gravity.START
+            lp.x = openX
+            keepInside(); frame()
             relayout()
         }
 
@@ -783,34 +926,60 @@ class CaptionService : Service() {
             }
         })
 
-        // ドラッグで上下に移動
+        // ドラッグで移動(幅を狭めているときは左右にも動く)
+        var startX = 0
         var startY = 0
+        var touchX = 0f
         var touchY = 0f
         box.setOnTouchListener { _, e ->
             detector.onTouchEvent(e)
             when (e.action) {
-                MotionEvent.ACTION_DOWN -> { startY = lp.y; touchY = e.rawY }
-                MotionEvent.ACTION_MOVE -> { lp.y = startY + (e.rawY - touchY).toInt(); relayout() }
+                MotionEvent.ACTION_DOWN -> { startX = lp.x; startY = lp.y; touchX = e.rawX; touchY = e.rawY }
+                MotionEvent.ACTION_MOVE -> {
+                    lp.x = startX + (e.rawX - touchX).toInt()
+                    lp.y = startY + (e.rawY - touchY).toInt()
+                    keepInside(); relayout()
+                }
             }
             true
         }
 
-        // 下のつまみをドラッグして高さを変える(指を離したら保存)
-        var resizeStartY = 0f
-        var resizeStartH = 0
-        handle.setOnTouchListener { _, e ->
+        // つまみをドラッグして大きさを変える(指を離したら保存)
+        var resizeX = 0f
+        var resizeY = 0f
+        var resizeW = 0
+        var resizeH = 0
+        fun resizer(wide: Boolean) = View.OnTouchListener { _, e ->
             when (e.action) {
-                MotionEvent.ACTION_DOWN -> { resizeStartY = e.rawY; resizeStartH = lp.height }
+                MotionEvent.ACTION_DOWN -> { resizeX = e.rawX; resizeY = e.rawY; resizeW = box.width; resizeH = lp.height }
                 MotionEvent.ACTION_MOVE -> {
-                    windowH = (resizeStartH + (e.rawY - resizeStartY)).toInt()
+                    windowH = (resizeH + (e.rawY - resizeY)).toInt()
                         .coerceIn((screenH * 0.15f).toInt(), (screenH * 0.95f).toInt())
                     lp.height = windowH
+                    if (wide) {
+                        val room = screenW - lp.x
+                        val want = (resizeW + (e.rawX - resizeX)).toInt().coerceIn(minOf(px(280), room), room)
+                        windowW = if (want >= screenW * 0.98f) full else want
+                        lp.width = windowW
+                    }
                     relayout()
                 }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL ->
-                    prefs.edit().putFloat(Prefs.WINDOW_RATIO, windowH.toFloat() / screenH).apply()
+                    prefs.edit().putFloat(Prefs.WINDOW_RATIO, windowH.toFloat() / screenH)
+                        .putFloat(Prefs.WINDOW_WIDTH, if (windowW == full) 1f else windowW.toFloat() / screenW).apply()
             }
             true
+        }
+        grip.setOnTouchListener(resizer(false))
+        corner.setOnTouchListener(resizer(true))
+        // 端末の向きが変わったら、同じ割合で大きさを決め直す
+        onScreenChanged = {
+            screenW = resources.displayMetrics.widthPixels
+            screenH = resources.displayMetrics.heightPixels
+            windowW = savedWidth()
+            windowH = (screenH * prefs.getFloat(Prefs.WINDOW_RATIO, Prefs.DEFAULT_WINDOW_RATIO)).toInt()
+            if (!minimized) { lp.width = windowW; lp.height = windowH }
+            keepInside(); relayout()
         }
         // 設定画面のスライダーで高さを変えたとき
         applyWindowRatio = { r ->
@@ -833,3 +1002,28 @@ object DirectAudio {
 
     fun reset() { queue.clear(); queue.add(Chunk(ShortArray(0), 0)) }
 }
+
+// 字幕ウィンドウの大きさを変えるつまみ(中央は横線3本、右下の角は斜めの両矢印)
+private class ResizeGrip(ctx: android.content.Context, private val corner: Boolean) : View(ctx) {
+    private val dp = resources.displayMetrics.density
+    private val p = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+        strokeWidth = dp * 3; style = android.graphics.Paint.Style.STROKE; strokeJoin = android.graphics.Paint.Join.MITER
+    }
+
+    override fun onDraw(c: android.graphics.Canvas) {
+        p.color = Theme.accent
+        val x = width / 2f - dp
+        val y = height / 2f - if (Theme.pop) dp * 1.5f else 0f
+        if (corner) {
+            val r = dp * 9
+            val a = dp * 8
+            c.drawLine(x - r + dp, y - r + dp, x + r - dp, y + r - dp, p)
+            c.drawPath(android.graphics.Path().apply {
+                moveTo(x - r, y - r + a); lineTo(x - r, y - r); lineTo(x - r + a, y - r)
+                moveTo(x + r, y + r - a); lineTo(x + r, y + r); lineTo(x + r - a, y + r)
+            }, p)
+        } else for (i in -1..1) c.drawLine(x - dp * 20, y + i * dp * 6, x + dp * 20, y + i * dp * 6, p)
+    }
+}
+
+private val END_RED = Color.rgb(255, 77, 58)

@@ -20,7 +20,7 @@ import androidx.core.content.ContextCompat
 class MainActivity : AppCompatActivity() {
 
     companion object {
-        // 字幕の「■ 終了」からアプリを閉じるため
+        // 字幕の「END」からアプリを閉じるため
         var current: MainActivity? = null
     }
 
@@ -33,7 +33,7 @@ class MainActivity : AppCompatActivity() {
         registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { res ->
             val data = res.data
             if (res.resultCode != RESULT_OK || data == null) {
-                info.text = "> 音声の取り込みが許可されませんでした"
+                info.text = "音声の取り込みが許可されませんでした"
                 return@registerForActivityResult
             }
             val service = Intent(this, CaptionService::class.java)
@@ -44,10 +44,10 @@ class MainActivity : AppCompatActivity() {
                 // 先に画面を開いておき、字幕ができたら下に組み込む
                 startActivity(Intent(this, PlayerActivity::class.java))
                 ContextCompat.startForegroundService(this, service)
-                info.text = "> アプリ内YouTubeで開始しました"
+                info.text = "TUBEを開始しました"
             } else {
                 ContextCompat.startForegroundService(this, service)
-                info.text = "> 開始しました。YouTubeアプリでライブを再生してください"
+                info.text = "STARTを開始しました。見たいアプリで動画かライブを再生してください"
                 moveTaskToBack(true)
             }
         }
@@ -56,7 +56,7 @@ class MainActivity : AppCompatActivity() {
     private val permLauncher =
         registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { result ->
             if (result[Manifest.permission.RECORD_AUDIO] == true || hasAudioPermission()) startFlow()
-            else info.text = "> マイク権限が必要です(再生音の取り込みに使います)"
+            else info.text = "マイクの許可が必要です(再生中の音声の取り込みに使います)"
         }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -67,11 +67,11 @@ class MainActivity : AppCompatActivity() {
 
         val ui = CyberUi(this)
         val (scroll, root) = ui.screen(tiles = true)
-        ui.header(root, "NEON//LINGUA", "リアルタイム翻訳字幕  EN ▸ JA  v${BuildConfig.VERSION_NAME}")
+        ui.header(root, "NEON//LINGUA", "リアルタイム字幕翻訳  v${BuildConfig.VERSION_NAME}")
 
         // 状態表示(ターミナル風)
         info = TextView(this).apply {
-            text = if (Theme.pop) "> START か ${if (BuildConfig.MINE) "PIPE" else "TUBE"} を押してください" else "> 「開始」を押してください"
+            text = "STARTか${if (BuildConfig.MINE) "PIPE" else "TUBE"}を押してください"
             textSize = 18f
             typeface = ui.mono
             setTextColor(Theme.CYAN)
@@ -83,6 +83,23 @@ class MainActivity : AppCompatActivity() {
         fun add(v: android.view.View, top: Int) =
             root.addView(v, LinearLayout.LayoutParams(ui.full, ui.wrap).apply { topMargin = ui.px(top) })
 
+        // START と PIPE(TUBE)の右上の「i」を押すと出る説明
+        val capture = "・マイク: 再生中の音声の取り込みに使います。周りの音は録りません\n・通知: 字幕の表示中を知らせます\n" +
+            "・画面共有: 押すたびに確認が出ます。使うのは音声だけです\n\n※ 音声の取り込みを許可していないアプリや動画では、字幕が出ません"
+        val notes = listOf(
+            "様々なアプリの上に字幕を重ねます。動画はそのアプリで再生します。\n\n必要な許可\n" +
+                "・ほかのアプリの上に重ねて表示: 初回だけ設定画面でオンにします\n$capture",
+            if (BuildConfig.MINE) "このアプリの中で動画を検索して再生し、映像に合わせて字幕を出します。\n\n必要な許可\n・なし\n\n※ ライブは、字幕を合わせるため20秒以上遅れて再生します"
+            else "このアプリの中でYouTubeを開き、下に字幕を出します。\n\n必要な許可\n$capture",
+        )
+        fun withNote(v: android.view.View, index: Int): android.view.View {
+            val note = notes.getOrNull(index) ?: return v
+            // START は明るい札なので、印は濃い色にする
+            val dot = if (index == 0) Theme.BG else if (Theme.pop) Pop.GREEN else if (Theme.fx) Cyber.HOT else Theme.WHITE
+            val mark = if (index > 0) Theme.BG else if (Theme.fx) Theme.YELLOW else Theme.WHITE
+            return ui.withDot(v, note, dot, mark)
+        }
+
         if (Theme.pop) {
             // ペルソナ4風:P4 HOME と同じ大きいタイルを 2×2 に並べる
             val tiles = listOf(
@@ -90,44 +107,53 @@ class MainActivity : AppCompatActivity() {
                 // 自分用の版では、TUBE の代わりに字幕を映像に合わせる PIPE を置く
                 if (BuildConfig.MINE) PopTile(this, 2, "PIPE", "アプリ内で見る", PopTile.SCREEN, Pop.GREEN) to { openDirect() }
                 else PopTile(this, 2, "TUBE", "アプリ内で見る", PopTile.TUBE, Theme.RED) to { embedMode = true; startFlow() },
-                PopTile(this, 3, "CONFIG", "詳細設定", PopTile.GEAR, Pop.YELLOW) to
+                PopTile(this, 3, "CONFIG", "設定", PopTile.GEAR, Pop.YELLOW) to
                     { startActivity(Intent(this, SettingsActivity::class.java)) },
-                PopTile(this, 4, "EXIT", "終了", PopTile.POWER, Pop.BLUE) to { quit() },
+                PopTile(this, 4, "END", "終了", PopTile.POWER, Theme.RED) to { quit() },
             )
-            tiles.chunked(2).forEach { pair ->
+            tiles.withIndex().chunked(2).forEach { pair ->
                 val row = LinearLayout(this)
-                pair.forEach { (v, action) ->
+                pair.forEach { (i, tile) ->
+                    val (v, action) = tile
                     v.setOnClickListener { action() }
-                    row.addView(v, LinearLayout.LayoutParams(0, ui.wrap, 1f).apply { setMargins(ui.px(4), 0, ui.px(4), 0) })
+                    row.addView(withNote(v, i), LinearLayout.LayoutParams(0, ui.wrap, 1f).apply { setMargins(ui.px(4), 0, ui.px(4), 0) })
                 }
                 add(row, 14)
             }
-            root.addView(ui.footer())
             setContentView(scroll)
             return
         }
 
-        // 開始:YouTubeアプリの上に字幕を重ねる
-        add(ui.button("▶ 開始(字幕ウィンドウ)", Theme.YELLOW, Theme.BG, Theme.YELLOW, 20f) {
-            embedMode = false; startFlow()
-        }, 28)
-        // 開始:アプリの中でYouTubeを開き、下に字幕を出す
-        if (!BuildConfig.MINE) add(ui.button("▶ 開始(アプリ内YouTube)", Color.TRANSPARENT, Theme.YELLOW, Theme.YELLOW, 20f) {
-            embedMode = true; startFlow()
-        }, 12)
-        if (BuildConfig.MINE) add(ui.button("▶ 開始(字幕を映像に合わせる)", Color.TRANSPARENT, Theme.YELLOW, Theme.YELLOW, 20f) {
-            openDirect()
-        }, 12)
-        // 終了:字幕を止めて、アプリも閉じる
-        add(ui.button("■ 終了", Color.TRANSPARENT, Theme.RED, Theme.RED) {
-            quit()
-        }, 12)
-        // 詳細設定(APIキー・文字サイズ・色・演出)は別画面
-        add(ui.button("⚙ 詳細設定", Color.TRANSPARENT, Theme.CYAN, Theme.CYAN, 18f) {
-            startActivity(Intent(this, SettingsActivity::class.java))
-        }, 28)
+        // ほかのテーマ:言葉と並びは同じにして、枠だけのボタンにする
+        fun tile(title: String, label: String, color: Int, solid: Boolean = false, onTap: () -> Unit) = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = android.view.Gravity.CENTER
+            background = ui.box(if (solid) color else Theme.PANEL, color, 2)
+            minimumHeight = ui.px(150)
+            setPadding(ui.px(8), ui.px(20), ui.px(8), ui.px(20))
+            val ink = if (solid) Theme.BG else color
+            fun line(t: String, size: Float) = addView(TextView(this@MainActivity).apply {
+                text = t; textSize = size; typeface = ui.monoBold; setTextColor(ink); gravity = android.view.Gravity.CENTER
+            })
+            line(title, 30f); line(label, 15f)
+            setOnClickListener { onTap() }
+        }
+        // サイバーパンクは絵の入ったタイル、ノーマルは枠だけのボタン
+        fun tile(number: Int, title: String, label: String, icon: PopTile.Icon, color: Int, solid: Boolean = false, onTap: () -> Unit) =
+            if (Theme.fx) CyberTile(this, number, title, label, icon, color, solid).apply { setOnClickListener { onTap() } }
+            else tile(title, label, color, solid, onTap)
+        listOf(
+            tile(1, "START", "字幕を重ねる", PopTile.TALK, Theme.YELLOW, solid = true) { embedMode = false; startFlow() },
+            if (BuildConfig.MINE) tile(2, "PIPE", "アプリ内で見る", PopTile.SCREEN, if (Theme.fx) Cyber.HOT else Theme.YELLOW) { openDirect() }
+            else tile(2, "TUBE", "アプリ内で見る", PopTile.TUBE, if (Theme.fx) Cyber.HOT else Theme.YELLOW) { embedMode = true; startFlow() },
+            tile(3, "CONFIG", "設定", PopTile.GEAR, Theme.CYAN) { startActivity(Intent(this, SettingsActivity::class.java)) },
+            tile(4, "END", "終了", PopTile.POWER, Theme.RED) { quit() },
+        ).withIndex().chunked(2).forEach { pair ->
+            val row = LinearLayout(this)
+            pair.forEach { (i, v) -> row.addView(withNote(v, i), LinearLayout.LayoutParams(0, ui.wrap, 1f).apply { setMargins(ui.px(4), 0, ui.px(4), 0) }) }
+            add(row, 14)
+        }
 
-        root.addView(ui.footer())
         setContentView(scroll)
     }
 
@@ -147,7 +173,7 @@ class MainActivity : AppCompatActivity() {
     private fun startFlow() {
         // 1. 他のアプリの上に表示する権限(字幕ウィンドウのときだけ必要)
         if (!embedMode && !Settings.canDrawOverlays(this)) {
-            info.text = "> 「他のアプリの上に重ねて表示」を許可してから、戻って「開始」をもう一度押してください"
+            info.text = "「他のアプリの上に重ねて表示」を許可してから、戻ってSTARTをもう一度押してください"
             startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
             return
         }

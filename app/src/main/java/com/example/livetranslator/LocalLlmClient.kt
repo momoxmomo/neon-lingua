@@ -20,12 +20,7 @@ class LocalLlmClient {
         private const val LOAD_MS = 90_000        // モデルの読み込みは数十秒かかることがある
         private const val RETRY_MS = 30_000L      // つながらなかったとき、次に試すまでの時間
 
-        // 「192.168.1.10」「192.168.1.10:1234」「http://…/」のどれでも受け付ける
-        fun baseUrl(address: String): String {
-            val a = Prefs.cleanAddress(address).trimEnd('/')
-            val url = if (a.contains("://")) a else "http://$a"
-            return if (Regex(":\\d+$").containsMatchIn(url)) url else "$url:$DEFAULT_PORT"
-        }
+        fun baseUrl(address: String) = Prefs.serverUrl(address, DEFAULT_PORT)
     }
 
     @Volatile private var readyFor = ""           // 準備のできた接続先とモデル
@@ -91,7 +86,7 @@ class LocalLlmClient {
         return (0 until out.length()).map { out.getJSONObject(it) }
             .filter { it.optString("type") == "message" }
             .joinToString("") { it.optString("content") }
-            .trim().ifBlank { throw IOException("訳が空でした") }
+            .trim().ifBlank { throw IOException("訳文が空でした") }
     }
 
     private fun post(address: String, body: JSONObject, readMs: Int): Pair<Int, String> {

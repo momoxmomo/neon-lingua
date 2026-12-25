@@ -6,6 +6,7 @@ import android.os.Bundle
 import android.os.SystemClock
 import android.view.Gravity
 import android.view.View
+import android.view.ViewGroup
 import android.widget.EditText
 import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
@@ -33,173 +34,81 @@ class SettingsActivity : AppCompatActivity() {
         val prefs = Prefs.of(this)
         Theme.load(prefs)
 
-        val ui = CyberUi(this)
+        val ui = CyberUi(this).apply { evenCards = true }
         val (scroll, root) = ui.screen()
-        root.setPadding(ui.px(20), ui.px(20), ui.px(20), ui.px(20))
+        root.setPadding(ui.px(16), ui.px(14), ui.px(16), ui.px(12))
+        // 幅の広い画面では関係のある項目を横に並べて、スクロールせずに見渡せるようにする。スマホでは縦に積む
+        val wide = resources.configuration.screenWidthDp >= 600
         fun add(v: View, top: Int = 6) =
             root.addView(v, LinearLayout.LayoutParams(ui.full, ui.wrap).apply { topMargin = ui.px(top) })
-        fun section(t: String) = ui.addLabel(root, ui.section(t), 20)
+        // 列の幅はどの行も同じにする:重み2は2列分(間のすき間8dpも含む)、重み0は右端のボタンで幅を固定
+        fun row(vararg cells: Pair<View, Float>, top: Int = 6) = add(LinearLayout(this).apply {
+            orientation = if (wide) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
+            cells.forEachIndexed { i, (v, weight) ->
+                ((v as? ViewGroup)?.getChildAt(0) as? TextView ?: v as? TextView)?.let {
+                    it.gravity = if (weight == 0f) Gravity.CENTER else it.gravity and Gravity.HORIZONTAL_GRAVITY_MASK or Gravity.CENTER_VERTICAL
+                }
+                addView(v, if (wide) LinearLayout.LayoutParams(ui.px(if (weight == 0f) 122 else if (weight == 2f) 8 else 0), ui.full, weight).apply { if (i > 0) marginStart = ui.px(8) }
+                    else LinearLayout.LayoutParams(ui.full, ui.wrap).apply { if (i > 0) topMargin = ui.px(6) })
+            }
+        }, top)
+        fun section(t: String) = ui.addLabel(root, ui.section(t), 14)
+        fun small(t: String, size: Float = 11f, color: Int = Theme.NOTE) = TextView(this).apply {
+            text = t; textSize = size; typeface = ui.mono; setTextColor(color)
+        }
 
         // ---------- 上部:戻る+タイトル ----------
         val top = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        top.addView(TextView(this).apply {
-            text = "◀ 戻る"
-            textSize = 16f
-            typeface = ui.monoBold
-            setTextColor(Theme.CYAN)
-            background = ui.box(Theme.PANEL, Theme.CYAN, 1)
-            setPadding(ui.px(12), ui.px(8), ui.px(12), ui.px(8))
-            setOnClickListener { close() }
-        })
-        if (Theme.pop) top.addView(PopTitle(this, "SETTINGS", ""),
+        top.addView(ui.word("BACK", Theme.CYAN, if (Theme.pop) 58 else 42) { close() })
+        if (Theme.pop) top.addView(PopTitle(this, "CONFIG", ""),
+            LinearLayout.LayoutParams(0, ui.wrap, 1f).apply { marginStart = ui.px(12) })
+        else if (Theme.fx) top.addView(CyberTitle(this, "CONFIG", ""),
             LinearLayout.LayoutParams(0, ui.wrap, 1f).apply { marginStart = ui.px(12) })
         else top.addView(TextView(this).apply {
-            text = "SETTINGS//"
+            text = "CONFIG"
             textSize = 22f
             typeface = ui.monoBold
             setTextColor(Theme.YELLOW)
-            setShadowLayer(10f, 0f, 0f, Theme.RED)
             setPadding(ui.px(16), 0, 0, 0)
         })
         root.addView(top)
-        if (!Theme.pop) root.addView(View(this).apply { setBackgroundColor(Theme.YELLOW) },
-            LinearLayout.LayoutParams(ui.full, ui.px(2)).apply { topMargin = ui.px(12) })
+        if (!Theme.pop) root.addView(View(this).apply {
+            if (Theme.fx) background = CyberHazard(resources.displayMetrics.density, Theme.YELLOW) else setBackgroundColor(Theme.YELLOW) },
+            LinearLayout.LayoutParams(ui.full, ui.px(if (Theme.fx) 6 else 2)).apply { topMargin = ui.px(12) })
 
         // ---------- 表示 ----------
         section("■ 表示")
         // テーマ(切り替えると字幕の色もそのテーマの初期色に戻る)
         val themeIds = Theme.THEMES.keys.toList()
-        add(ui.dropdown(Theme.THEMES.values.map { "THEME: ${it.first}" }, themeIds.indexOf(Theme.name)) { i ->
+        // 見出しとつまみを1行に
+        fun slider(name: String, min: Int, max: Int, value: Int, onChange: (Int, Boolean) -> Unit) = LinearLayout(this).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            val label = small("$name  $value%", 13f, if (Theme.pop) Pop.INK else Theme.YELLOW)
+            addView(label, LinearLayout.LayoutParams(if (wide) ui.wrap else ui.px(118), ui.wrap))
+            addView(ui.slider(min, max, value) { pct, fromUser -> label.text = "$name  $pct%"; onChange(pct, fromUser) },
+                LinearLayout.LayoutParams(0, ui.wrap, 1f))
+        }
+        row(ui.withInfo(ui.dropdown(Theme.THEMES.values.map { "テーマ: ${it.first}" }, themeIds.indexOf(Theme.name)) { i ->
             if (themeIds[i] != Theme.name) {
                 Theme.switchTo(prefs, themeIds[i])
                 recreate()   // 新しい配色で画面を作り直す
             }
-        })
-        // 文字サイズ(50%〜150%)
-        val sizeLabel = ui.label("")
-        root.addView(sizeLabel)
-        val initSize = (prefs.getFloat(Prefs.FONT_SCALE, 1f) * 100).toInt()
-        sizeLabel.text = "文字サイズ  $initSize%"
-        add(ui.slider(50, 150, initSize) { pct, _ ->
-            sizeLabel.text = "文字サイズ  $pct%"
+        }, "画面と字幕の見た目を選びます。切り替えると、文字の色もそのテーマの初期色に戻ります。") to 1f,
+            ui.withInfo(slider("文字サイズ", 50, 150, (prefs.getFloat(Prefs.FONT_SCALE, 1f) * 100).toInt()) { pct, _ ->
             prefs.edit().putFloat(Prefs.FONT_SCALE, pct / 100f).apply()
-        }, 0)
-        // 字幕ウィンドウの高さ(20%〜90%。字幕の下のつまみでも変えられる)
-        val heightLabel = ui.label("")
-        root.addView(heightLabel)
-        val initH = (prefs.getFloat(Prefs.WINDOW_RATIO, Prefs.DEFAULT_WINDOW_RATIO) * 100).toInt()
-        heightLabel.text = "字幕ウィンドウの高さ  $initH%"
-        add(ui.slider(20, 90, initH) { pct, fromUser ->
-            heightLabel.text = "字幕ウィンドウの高さ  $pct%"
-            if (fromUser) prefs.edit().putFloat(Prefs.WINDOW_RATIO, pct / 100f).apply()
-        }, 0)
-        // 変換中の走査線ノイズ
-        add(ui.toggle("走査線ノイズ:ON", "走査線ノイズ:OFF",
-            { prefs.getBoolean(Prefs.SCANLINE_FX, true) },
-            { prefs.edit().putBoolean(Prefs.SCANLINE_FX, it).apply() }), 12)
+        }, "字幕の文字の大きさです。100%が標準です。") to 1f,
+            // 字幕ウィンドウの高さ(字幕の下のつまみでも変えられる)
+            ui.withInfo(slider("字幕の高さ", 20, 90, (prefs.getFloat(Prefs.WINDOW_RATIO, Prefs.DEFAULT_WINDOW_RATIO) * 100).toInt()) { pct, fromUser ->
+                if (fromUser) prefs.edit().putFloat(Prefs.WINDOW_RATIO, pct / 100f).apply()
+            }, "字幕ウィンドウの高さです。画面の高さに対する割合で決めます。ウィンドウの右下の角をドラッグすると、幅も変えられます。") to 1f)
 
-        // ---------- 翻訳API(オフ・空欄なら端末内のML Kitだけで翻訳) ----------
-        section("■ 翻訳API")
-        // 訳の口調(ローカルLLM・Gemini・DeepLの訳に反映。端末内のML Kitの訳は変わらない)
-        root.addView(ui.label("訳の口調"))
-        val toneRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        fun showTones() {
-            toneRow.removeAllViews()
-            Prefs.TONE_NAMES.forEachIndexed { i, name ->
-                toneRow.addView(ui.choice(name, Prefs.tone(prefs) == i) {
-                    prefs.edit().putInt(Prefs.TONE, i).apply(); showTones()
-                }, LinearLayout.LayoutParams(0, ui.wrap, 1f).apply { if (i > 0) marginStart = ui.px(6) })
-            }
-        }
-        showTones()
-        add(toneRow, 0)
-        add(TextView(this).apply {
-            text = "※ ローカルLLM・Gemini・DeepL の訳に反映されます(DeepL は まじめ/それ以外 の2段階)"
-            textSize = 11f
-            typeface = ui.mono
-            setTextColor(Theme.NOTE)
-        }, 4)
-        fun apiToggle(name: String, key: String) = ui.toggle("$name を使う", "$name を使わない",
-            { prefs.getBoolean(key, true) }, { prefs.edit().putBoolean(key, it).apply() })
-        add(apiToggle("Gemini", Prefs.USE_GEMINI))
-        // キーの取得ページへの小さなリンク
-        fun keyLink(t: String, url: String) = add(TextView(this).apply {
-            text = "▸ $t"
-            textSize = 11f
-            typeface = ui.mono
-            setTextColor(Theme.LINK)
-            paintFlags = paintFlags or android.graphics.Paint.UNDERLINE_TEXT_FLAG
-            setPadding(ui.px(2), 0, 0, 0)
-            setOnClickListener {
-                try { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) } catch (_: Exception) {}
-            }
-        }, 4)
-        geminiInput = ui.secretField("Gemini APIキー(未入力)", Prefs.geminiKey(prefs))
-        add(geminiInput, 4)
-        keyLink("Gemini APIキーを取得(Google AI Studio)", "https://aistudio.google.com/apikey")
-        add(apiToggle("DeepL", Prefs.USE_DEEPL), 12)
-        deeplInput = ui.secretField("DeepL APIキー(未入力)", Prefs.deeplKey(prefs))
-        add(deeplInput, 4)
-        keyLink("DeepL APIキーを取得(DeepL API Free)", "https://www.deepl.com/ja/pro-api")
-
-        // ---------- ローカルLLM(同じLANのPCの LM Studio。使えないときは上の翻訳APIに任せる) ----------
-        section("■ ローカルLLM(自宅のPC)")
-        val localToggle = ui.toggle("ローカルLLM を優先して使う", "ローカルLLM を使わない(押すとオン)",
-            { prefs.getBoolean(Prefs.USE_LOCAL, false) },
-            { prefs.edit().putBoolean(Prefs.USE_LOCAL, it).apply() })
-        add(localToggle)
-        root.addView(ui.label("PCのアドレス"))
-        addressInput = ui.textField("例 192.168.1.10:1234", Prefs.localAddress(prefs))
-        add(addressInput, 0)
-        root.addView(ui.label("モデル名"))
-        modelInput = ui.textField(Prefs.DEFAULT_LOCAL_MODEL, Prefs.localModel(prefs))
-        add(modelInput, 0)
-        val testResult = TextView(this).apply {
-            text = "※ PCの LM Studio でサーバーを起動し、LANからの接続を許可してください。\n" +
-                "※ 英文は暗号化せずにPCへ送ります。自宅など、信頼できるWi-Fiで使ってください。"
-            textSize = 11f
-            typeface = ui.mono
-            setTextColor(Theme.NOTE)
-        }
-        add(ui.button("接続テスト", Theme.PANEL, Theme.CYAN, Theme.CYAN, 15f) {
-            testLocal(testResult) {
-                // つながったら、そのまま使えるようにオンにする
-                if (!prefs.getBoolean(Prefs.USE_LOCAL, false)) localToggle.performClick()
-            }
-        }, 10)
-        add(testResult, 4)
-
-        // ---------- 音声認識(同じLANのPCの whisper.cpp。使えないときは端末内の Vosk) ----------
-        section("■ 音声認識(自宅のPC)")
-        val whisperToggle = ui.toggle("PCの Whisper で聞き取り直す", "端末内だけで聞き取る(押すとPCを使う)",
-            { prefs.getBoolean(Prefs.USE_WHISPER, false) },
-            { prefs.edit().putBoolean(Prefs.USE_WHISPER, it).apply() })
-        add(whisperToggle)
-        root.addView(ui.label("PCのアドレス(空欄ならローカルLLMと同じPC)"))
-        whisperInput = ui.textField("例 192.168.1.10:${WhisperClient.DEFAULT_PORT}",
-            prefs.getString(Prefs.WHISPER_ADDRESS, "").orEmpty())
-        add(whisperInput, 0)
-        val whisperResult = TextView(this).apply {
-            text = "※ PCで whisper.cpp のサーバーを起動しておいてください。日本語の発言は訳さずそのまま出ます。\n" +
-                "※ 再生中の音声を暗号化せずにPCへ送ります。自宅など、信頼できるWi-Fiで使ってください。"
-            textSize = 11f
-            typeface = ui.mono
-            setTextColor(Theme.NOTE)
-        }
-        add(ui.button("接続テスト(音声認識)", Theme.PANEL, Theme.CYAN, Theme.CYAN, 15f) {
-            testWhisper(whisperResult) {
-                if (!prefs.getBoolean(Prefs.USE_WHISPER, false)) whisperToggle.performClick()
-            }
-        }, 10)
-        add(whisperResult, 4)
-
-        // ---------- 字幕の色(変える場所をプルダウンで選んで、色をタップ) ----------
-        section("■ 字幕の色")
+        // ---------- 字幕の文字の色(訳文か原文かをプルダウンで選んで、色をタップ) ----------
+        section("■ 文字の色")
         var item = Theme.COLOR_ITEMS[0]
-        val swatchRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val swatchRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
         val swatches = Theme.PALETTE.map { c -> View(this) to c }
         fun refresh() {
             val cur = prefs.getInt(item.key, item.def)
@@ -207,43 +116,118 @@ class SettingsActivity : AppCompatActivity() {
         }
         swatches.forEach { (v, c) ->
             v.setOnClickListener { prefs.edit().putInt(item.key, c).apply(); refresh() }
-            swatchRow.addView(v, LinearLayout.LayoutParams(ui.px(34), ui.px(34)).apply { marginEnd = ui.px(10) })
+            swatchRow.addView(v, LinearLayout.LayoutParams(ui.px(29), ui.px(29)).apply { marginEnd = ui.px(6) })
         }
-        add(ui.dropdown(Theme.COLOR_ITEMS.map { it.title }, 0) { i -> item = Theme.COLOR_ITEMS[i]; refresh() })
-        add(HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false; addView(swatchRow) }, 10)
-        add(TextView(this).apply {
-            text = "↺ 色を初期設定に戻す"
-            textSize = 14f
-            typeface = ui.mono
-            setTextColor(Theme.LINK)
-            setPadding(0, ui.px(6), 0, 0)
-            setOnClickListener { Theme.resetColors(prefs); refresh() }
-        }, 8)
+        row(ui.withInfo(ui.dropdown(Theme.COLOR_ITEMS.map { it.title }, 0) { i -> item = Theme.COLOR_ITEMS[i]; refresh() },
+                "訳文か原文を選んでから、右の色を押すと、その文字の色が変わります。") to 1f,
+            HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false; isFillViewport = true; addView(swatchRow) } to 2f,
+            ui.withInfo(small("RESET", 14f, Theme.CYAN).apply {
+                background = ui.box(Theme.PANEL, Theme.CYAN, 1)
+                setPadding(ui.px(8), ui.px(8), ui.px(10), ui.px(10))
+                setOnClickListener { Theme.resetColors(prefs); refresh() }
+            }, "訳文と原文の色を、どちらも今のテーマの初期色に戻します。") to 0f)
         refresh()
 
-        // ---------- このアプリについて ----------
-        section("■ このアプリについて")
-        add(TextView(this).apply {
-            text = "ネオン・リンガ v${BuildConfig.VERSION_NAME}\n" +
-                "YouTubeなどの英語音声を文字起こしして、日本語字幕にします。\n\n" +
-                "使用しているソフトウェア:\n" +
-                "・Vosk 音声認識と英語モデル(Apache License 2.0 / Alpha Cephei)\n" +
-                "・ML Kit 翻訳(Google ML Kit 利用規約)\n" +
-                "・whisper.cpp / Whisper(MIT License、PCで聞き取る場合)\n" +
-                "・JNA(Apache License 2.0)\n" +
-                "・AndroidX(Apache License 2.0)\n\n" +
-                "Gemini・DeepL を使う場合は、各サービスの利用規約に従ってご自身のAPIキーでご利用ください。\n" +
-                "本アプリは YouTube・Google・DeepL とは関係のない個人制作のアプリです。"
-            textSize = 11f
-            typeface = ui.mono
-            setTextColor(Theme.NOTE)
-            setLineSpacing(0f, 1.2f)
-        }, 4)
+        // ---------- 翻訳(オフ・空欄なら端末内のML Kitだけで翻訳) ----------
+        section("■ 翻訳")
+        // 訳の口調(ローカルLLM・Gemini・DeepLの訳に反映。端末内のML Kitの訳は変わらない)
+        val toneRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val toneNotes = listOf(
+            "丁寧で落ち着いた「です・ます」の訳文にします。端末内の翻訳には効きません。",
+            "友達と話すような、くだけた訳文にします。端末内の翻訳には効きません。",
+            "荒っぽい口調の訳文にします。DeepLでは「ふつう」と同じになり、端末内の翻訳には効きません。")
+        fun showTones() {
+            toneRow.removeAllViews()
+            Prefs.TONE_NAMES.forEachIndexed { i, name ->
+                toneRow.addView(ui.withInfo(ui.choice(name, Prefs.tone(prefs) == i) {
+                    prefs.edit().putInt(Prefs.TONE, i).apply(); showTones()
+                }, toneNotes[i]), LinearLayout.LayoutParams(0, ui.wrap, 1f).apply { if (i > 0) marginStart = ui.px(6) })
+            }
+        }
+        showTones()
+        add(toneRow)
+        fun apiToggle(name: String, key: String, note: String) = ui.withInfo(ui.toggle(name, name,
+            { prefs.getBoolean(key, true) }, { prefs.edit().putBoolean(key, it).apply() }), note)
+        // キーの取得ページへの小さなリンク
+        fun keyLink(url: String) = ui.withInfo(small("GET KEY", 14f, Theme.CYAN).apply {
+            background = ui.box(Theme.PANEL, Theme.CYAN, 1)
+            setPadding(ui.px(8), ui.px(8), ui.px(10), ui.px(10))
+            setOnClickListener {
+                try { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) } catch (_: Exception) {}
+            }
+        }, "APIキーを発行するページをブラウザで開きます。アカウントが必要です。")
+        geminiInput = ui.secretField("Gemini APIキー(未入力)", Prefs.geminiKey(prefs))
+        row(apiToggle("Gemini", Prefs.USE_GEMINI, "GoogleのAIで翻訳します。ローカルLLMが使えないときに使います。原文をネットへ送ります。キーが空欄なら使いません。") to 1f,
+            ui.withInfo(geminiInput, "GeminiのAPIキーを貼り付けます。この端末の中に保存されます。") to 2f, keyLink("https://aistudio.google.com/apikey") to 0f)
+        deeplInput = ui.secretField("DeepL APIキー(未入力)", Prefs.deeplKey(prefs))
+        row(apiToggle("DeepL", Prefs.USE_DEEPL, "DeepLで翻訳します。ローカルLLMもGeminiも使えないときに使います。原文をネットへ送ります。キーが空欄なら使いません。") to 1f,
+            ui.withInfo(deeplInput, "DeepLのAPIキーを貼り付けます。この端末の中に保存されます。") to 2f, keyLink("https://www.deepl.com/ja/pro-api") to 0f)
 
-        root.addView(ui.footer())
+        // ---------- 自宅のPC(翻訳は LM Studio、聞き取りは whisper.cpp。使えないときは上の翻訳APIや端末内の Vosk) ----------
+        section("■ 自宅のPC")
+        fun testButton(note: String, onTap: () -> Unit) = ui.withInfo(ui.button("TEST", Theme.PANEL, Theme.CYAN, Theme.CYAN, 15f, onTap).apply {
+            minHeight = 0; minimumHeight = 0; minWidth = 0; minimumWidth = 0
+            setPadding(ui.px(8), ui.px(10), ui.px(10), ui.px(10))
+        }, note)
+        val result = small("※ 翻訳はLM Studio(LANからの接続を許可)、音声認識はwhisper.cppのサーバーを、PCで起動しておきます。\n" +
+            "※ 原文と再生中の音声を、暗号化せずにPCへ送ります。自宅など、信頼できるWi-Fiで使ってください。")
+        // つながったら、そのまま使えるようにオンにする
+        val localToggle = ui.toggle("ローカルLLM", "ローカルLLM",
+            { prefs.getBoolean(Prefs.USE_LOCAL, false) },
+            { prefs.edit().putBoolean(Prefs.USE_LOCAL, it).apply() })
+        addressInput = ui.textField("例 192.168.1.10:1234", Prefs.localAddress(prefs))
+        modelInput = ui.textField("モデル名 ${Prefs.DEFAULT_LOCAL_MODEL}", Prefs.localModel(prefs))
+        row(ui.withInfo(localToggle, "自宅のPCのLM Studioで翻訳します。オンにすると最優先で使い、接続できないときはGemini、DeepL、端末内の翻訳の順に切り替わります。") to 1f,
+            ui.withInfo(addressInput, "LM Studioを動かしているPCのIPアドレスとポートです。例 192.168.1.10:1234") to 1f,
+            ui.withInfo(modelInput, "LM Studioに表示されるモデル名です。空欄なら${Prefs.DEFAULT_LOCAL_MODEL}を使います。") to 1f,
+            testButton("PCに接続して、1文を翻訳します。成功すると、ローカルLLMがオンになります。") {
+            testLocal(result) { if (!prefs.getBoolean(Prefs.USE_LOCAL, false)) localToggle.performClick() }
+        } to 0f)
+        val whisperToggle = ui.toggle("Whisper", "Whisper",
+            { prefs.getBoolean(Prefs.USE_WHISPER, false) },
+            { prefs.edit().putBoolean(Prefs.USE_WHISPER, it).apply() })
+        whisperInput = ui.textField("空欄なら上と同じPC",
+            prefs.getString(Prefs.WHISPER_ADDRESS, "").orEmpty())
+        // モデルはPCのサーバー側で決まるので、入力欄ではなく説明を置いて列をそろえる
+        val whisperNote = small("モデルはPC側で設定", 14f, Theme.DIM3).apply {
+            background = ui.box(Theme.PANEL, Theme.DIM2, 1)
+            setPadding(ui.px(12), ui.px(10), ui.px(12), ui.px(10))
+        }
+        row(ui.withInfo(whisperToggle, "自宅のPCのWhisperで音声認識をします。接続できないときは、端末内の音声認識(Vosk)に切り替わります。") to 1f,
+            ui.withInfo(whisperInput, "whisper.cppのサーバーを動かしているPCのIPアドレスとポートです。空欄なら、ローカルLLMと同じPCのポート${WhisperClient.DEFAULT_PORT}を使います。") to 1f,
+            ui.withInfo(whisperNote, "Whisperのモデルは、PCでサーバーを起動するときに決まります。ここでは変えられません。") to 1f,
+            testButton("PCのWhisperに接続できるか確かめます。成功すると、Whisperがオンになります。") {
+            testWhisper(result) { if (!prefs.getBoolean(Prefs.USE_WHISPER, false)) whisperToggle.performClick() }
+        } to 0f)
+        add(result)
+
+        // ---------- このアプリについて(押すと開く) ----------
+        val about = small("YouTubeなどの音声を認識して、日本語の字幕にします。\n\n" +
+            "使用しているソフトウェア:\n" +
+            "・Voskと英語モデル(Apache License 2.0 / Alpha Cephei)\n" +
+            "・ML Kit翻訳(Google ML Kit 利用規約)\n" +
+            "・whisper.cpp / Whisper(MIT License、PCで音声認識をする場合)\n" +
+            "・JNA(Apache License 2.0)\n" +
+            "・AndroidX(Apache License 2.0)\n\n" +
+            "Gemini・DeepLを使う場合は、各サービスの利用規約に従ってご自身のAPIキーでご利用ください。\n" +
+            "本アプリはYouTube・Google・DeepLとは関係のない個人制作のアプリです。").apply {
+            setLineSpacing(0f, 1.2f)
+            visibility = View.GONE
+        }
+        val aboutTitle = "ネオン・リンガ v${BuildConfig.VERSION_NAME} について"
+        val aboutTag = ui.section("▸ $aboutTitle")
+        aboutTag.setOnClickListener {
+            val open = about.visibility != View.VISIBLE
+            about.visibility = if (open) View.VISIBLE else View.GONE
+            aboutTag.text = (if (open) "▾ " else "▸ ") + aboutTitle
+            if (open) scroll.post { scroll.smoothScrollTo(0, root.height) }
+        }
+        ui.addLabel(root, aboutTag, 14)
+        add(about)
+
         setContentView(scroll)
 
-        // 戻る操作も「◀ 戻る」と同じ動きにする
+        // 戻る操作も「BACK」と同じ動きにする
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() = close()
         })
@@ -253,7 +237,7 @@ class SettingsActivity : AppCompatActivity() {
     private fun testLocal(result: TextView, onSuccess: () -> Unit) {
         val address = Prefs.cleanAddress(addressInput.text.toString())
         val model = modelInput.text.toString().trim().ifBlank { Prefs.DEFAULT_LOCAL_MODEL }
-        if (address.isBlank()) { result.text = "PCのアドレスを入力してください"; return }
+        if (address.isBlank()) { result.text = "PCのIPアドレスを入力してください"; return }
         val tone = Prefs.tone(Prefs.of(this))
         result.text = "接続中…(初回はモデルの読み込みに数十秒かかることがあります)"
         thread(isDaemon = true) {
@@ -284,7 +268,7 @@ class SettingsActivity : AppCompatActivity() {
     private fun testWhisper(result: TextView, onSuccess: () -> Unit) {
         val typed = Prefs.cleanAddress(whisperInput.text.toString())
         val address = typed.ifBlank { Prefs.defaultWhisperAddress(Prefs.cleanAddress(addressInput.text.toString())) }
-        if (address.isBlank()) { result.text = "PCのアドレスを入力してください"; return }
+        if (address.isBlank()) { result.text = "PCのIPアドレスを入力してください"; return }
         result.text = "接続中…"
         thread(isDaemon = true) {
             var ok = false
@@ -294,7 +278,7 @@ class SettingsActivity : AppCompatActivity() {
                 val start = SystemClock.elapsedRealtime()
                 client.test(address)
                 ok = true
-                "接続できました。PCでの聞き取りをオンにしました(${SystemClock.elapsedRealtime() - start}ミリ秒)"
+                "接続できました。Whisperをオンにしました(${SystemClock.elapsedRealtime() - start}ミリ秒)"
             } catch (e: Exception) {
                 "接続できません: ${e.message}"
             }

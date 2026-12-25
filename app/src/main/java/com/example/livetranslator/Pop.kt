@@ -4,6 +4,7 @@ import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.ColorFilter
+import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.PixelFormat
@@ -59,9 +60,14 @@ abstract class PopDrawable(protected val dp: Float) : Drawable() {
 }
 
 // アプリの画面の背景
-class PopBackdrop(dp: Float, private val tiles: Boolean) : PopDrawable(dp) {
+// above:この部品より上にある部分の高さ(上の部品と絵柄をつなげるため)
+class PopBackdrop(dp: Float, private val tiles: Boolean, private val above: () -> Int = { 0 }) : PopDrawable(dp) {
     override fun draw(c: Canvas) {
-        val w = bounds.width().toFloat(); val h = bounds.height().toFloat()
+        c.save()
+        c.clipRect(bounds)
+        val up = above().toFloat()
+        c.translate(0f, -up)
+        val w = bounds.width().toFloat(); val h = bounds.height() + up
         c.drawColor(Pop.YELLOW)
         val k = w / 1080f
         fun ring(x: Float, y: Float, vararg a: Pair<Int, Int>) = a.forEach { (r, col) ->
@@ -74,6 +80,7 @@ class PopBackdrop(dp: Float, private val tiles: Boolean) : PopDrawable(dp) {
         if (tiles) Pop.rainbow(c, paint, 0f, h, 640 * k, 74 * k, 760 * k)
         else Pop.rainbow(c, paint, 0f, h, w * 0.86f, w * 0.045f, w * 0.12f)
         Pop.dots(c, paint, w, h, 24 * k, 4.2f * k, Color.argb(110, 255, 150, 0))
+        c.restore()
     }
 }
 
@@ -100,21 +107,6 @@ class PopCard(dp: Float, private val fill: Int, private val stroke: Int, private
     }
 }
 
-// 字幕ウィンドウの背景:黄色と虹。文字は札の上に載るので、背景が明るくても読める
-class PopWindow(dp: Float) : PopDrawable(dp) {
-    override fun draw(c: Canvas) {
-        val w = bounds.width().toFloat(); val h = bounds.height().toFloat()
-        c.drawColor(Pop.YELLOW)
-        paint.color = Color.rgb(255, 200, 0); c.drawCircle(0f, h, w * 0.7f, paint)
-        paint.color = Pop.YELLOW; c.drawCircle(0f, h, w * 0.5f, paint)
-        paint.color = Color.rgb(255, 180, 0); c.drawCircle(0f, h, w * 0.32f, paint)
-        Pop.rainbow(c, paint, 0f, h, w * 0.68f, w * 0.07f, h * 0.35f)
-        Pop.dots(c, paint, w, h, dp * 9, dp * 1.6f, Color.argb(110, 255, 150, 0))
-        paint.color = Pop.INK
-        c.drawRect(0f, 0f, w, dp * 4, paint)
-    }
-}
-
 // 字幕の動き:札が横から飛び込み、5色の帯が横切ると訳に変わる
 object PopMotion {
     const val ENTER = 320L      // 飛び込む時間(ミリ秒)
@@ -134,42 +126,83 @@ object PopMotion {
     }
 }
 
-// デッキや P4 HOME と同じ、角ばった英字
-object PopGlyphs {
-    const val ADVANCE = 6.1f
-    // 5×7 のマス目に打った点を線でつなぐ(「;」で線を区切る)
-    private val SHAPES = mapOf(
-        'A' to "06 02 20 40 46;04 44", 'B' to "00 30 41 42 33 44 45 36 06 00;03 33", 'C' to "40 10 01 06 46",
-        'E' to "40 00 06 46;03 33", 'F' to "40 00 06;03 33", 'G' to "40 10 01 06 46 43 23", 'I' to "20 26",
-        'L' to "00 06 46", 'N' to "06 00 46 40", 'P' to "06 00 40 42 33 03", 'O' to "10 40 45 36 06 01 10", 'R' to "06 00 40 42 33 03;23 46",
-        'S' to "40 10 01 03 43 45 36 06", 'T' to "00 40;20 26", 'U' to "00 06 36 45 40", 'X' to "00 46;40 06",
-        '/' to "40 06",
-    )
+// アプリ全体で使う英字:横広で斜めの自作の字形。頭文字だけ傾けた紙片に入れる
+// (Echo のデッキ p4.js の NUM と同じ形。B・F・G だけはここで足した)
+object PopType {
+    private class Glyph(val width: Float, d: String) { val path: Path = PathParser.createPathFromPathData(d) }
+
+    private const val WIDE = 1.4f
+    private const val HEAD = 4f     // 頭文字の紙片がはみ出す幅
+    private val fill = Paint(Paint.ANTI_ALIAS_FLAG)
     private val line = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.STROKE; strokeCap = Paint.Cap.ROUND; strokeJoin = Paint.Join.ROUND
+        style = Paint.Style.STROKE; strokeWidth = 2.7f
+        strokeCap = Paint.Cap.BUTT; strokeJoin = Paint.Join.MITER
     }
 
-    // cx を中心に、下端を bottom に合わせて描く。u は1マスの大きさ
-    fun draw(c: Canvas, text: String, cx: Float, bottom: Float, maxW: Float, maxU: Float, color: Int, weight: Float = 1.25f) {
-        val n = text.length * ADVANCE - 2.1f
-        val u = min(maxU, maxW / n)
-        var x = cx - n * u / 2
-        val top = bottom - 6 * u
-        line.color = color
-        line.strokeWidth = u * weight
-        for (ch in text) {
-            SHAPES[ch]?.split(";")?.forEach { stroke ->
-                val path = Path()
-                stroke.split(" ").forEachIndexed { i, q ->
-                    val gy = q[1] - '0'
-                    val px = x + ((q[0] - '0') + (3 - gy) * 0.14f) * u   // 少し右に傾ける
-                    if (i == 0) path.moveTo(px, top + gy * u) else path.lineTo(px, top + gy * u)
+    // 字の位置(横は WIDE 倍する前の目盛り)。頭文字の紙片のあとは少し空ける
+    private fun gap(i: Int) = if (i == 0) 0f else 3.4f + if (i == 1) 4.6f else 0f
+
+    // 1目盛りを1としたときの全体の幅(高さは紙片を含めて約20)
+    fun width(text: String): Float =
+        HEAD + text.mapNotNull { SHAPES[it] }.withIndex().sumOf { (i, g) -> (gap(i) + g.width).toDouble() }.toFloat() * WIDE
+
+    // cx・cy を中心に描く。maxU は1目盛りの大きさの上限
+    fun draw(c: Canvas, text: String, cx: Float, cy: Float, maxW: Float, maxU: Float,
+             ink: Int, head: Int, edge: Int = Color.WHITE) {
+        val total = width(text)
+        val u = min(maxU, maxW / total)
+        c.save()
+        c.translate(cx - total * u / 2, cy - 7 * u)
+        c.scale(u, u)
+        var at = 0f
+        text.mapNotNull { SHAPES[it] }.forEachIndexed { i, g ->
+            at += gap(i)
+            c.save()
+            c.translate(HEAD + at * WIDE, 0f)
+            if (i == 0) c.rotate(-6f, g.width * WIDE / 2, 7f)
+            else { c.concat(Matrix().apply { setSkew(-0.2126f, 0f) }); c.translate(1.5f, 0f) }
+            c.scale(WIDE, 1f)
+            if (i == 0) {
+                val r = g.width
+                fun chip(e: Float) = Path().apply {
+                    moveTo(-2.9f - e, -3.4f - e); lineTo(r + 3f + e, -2.8f - e)
+                    lineTo(r + 2.5f + e, 17.4f + e); lineTo(-2.5f - e, 16.9f + e); close()
                 }
-                c.drawPath(path, line)
+                fill.color = edge; c.drawPath(chip(1.1f), fill)
+                fill.color = Pop.INK; c.drawPath(chip(0f), fill)
             }
-            x += ADVANCE * u
+            line.color = if (i == 0) head else ink
+            c.drawPath(g.path, line)
+            c.restore()
+            at += g.width
         }
+        c.restore()
     }
+
+    private val SHAPES = mapOf(
+        'A' to Glyph(8f, "M-.2 15.2L3.2 0L4.8 0L8.2 15.2M1.6 10L6.4 10"),
+        'D' to Glyph(7f, "M0 0L2.8 0C5.6 0 7 2.8 7 7C7 11.2 5.6 14 2.8 14L0 14Z"),
+        'E' to Glyph(6.2f, "M6.2 0L0 0L0 14L6.4 14M0 7L5.4 7"),
+        'H' to Glyph(6.8f, "M0 -1.2L0 15.2M6.8 -1.2L6.8 15.2M0 7L6.8 7"),
+        'N' to Glyph(7.2f, "M0 15.2L0 0L1 0L6.2 14L7.2 14L7.2 -1.2"),
+        'C' to Glyph(7f, "M7 2.8C6.2 .9 5 0 3.7 0C1.3 0 0 3.2 0 7C0 10.8 1.3 14 3.7 14C5 14 6.2 13.1 7 11.2"),
+        'I' to Glyph(0f, "M0 -1.2L0 15.2"),
+        'L' to Glyph(6f, "M0 -1.2L0 14L6 14"),
+        'M' to Glyph(8.8f, "M0 15.2L0 0L1 0L4.4 9L7.8 0L8.8 0L8.8 15.2"),
+        'O' to Glyph(7.8f, "M3.9 0C6.4 0 7.8 3 7.8 7C7.8 11 6.4 14 3.9 14C1.4 14 0 11 0 7C0 3 1.4 0 3.9 0Z"),
+        'R' to Glyph(7f, "M0 15.2L0 0L3.6 0C5.8 0 6.9 1.6 6.9 4C6.9 6.4 5.8 8 3.6 8L0 8M3.2 8L7.2 15.2"),
+        'S' to Glyph(6.9f, "M6.6 2.6C5.9 .8 4.8 0 3.4 0C1.6 0 .4 1.3 .4 3.4C.4 7.4 6.9 6.2 6.9 10.4C6.9 12.7 5.5 14 3.5 14C1.8 14 .6 13.1 0 11.2"),
+        'T' to Glyph(6.4f, "M-.8 0L7.2 0M3.2 0L3.2 15.2"),
+        'V' to Glyph(7.6f, "M-.3 -1.2L3.3 14L4.3 14L7.9 -1.2"),
+        'B' to Glyph(6.8f, "M0 0L3.4 0C5.4 0 6.3 1.4 6.3 3.4C6.3 5.4 5.4 6.8 3.4 6.8L0 6.8M0 0L0 14L3.6 14C5.8 14 6.8 12.6 6.8 10.4C6.8 8.2 5.8 6.8 3.6 6.8"),
+        'F' to Glyph(6.2f, "M6.2 0L0 0L0 15.2M0 7L5.4 7"),
+        'G' to Glyph(7f, "M7 2.8C6.2 .9 5 0 3.7 0C1.3 0 0 3.2 0 7C0 10.8 1.3 14 3.7 14C5.6 14 7 12.6 7 10.6L7 7.8L4 7.8"),
+        'K' to Glyph(7f, "M0 -1.2L0 15.2M6.8 -1.2L.8 8M2.8 5.6L7.2 15.2"),
+        'P' to Glyph(6.9f, "M0 15.2L0 0L3.6 0C5.8 0 6.9 1.6 6.9 4C6.9 6.4 5.8 8 3.6 8L0 8"),
+        'U' to Glyph(7f, "M0 -1.2L0 9.2C0 12.4 1.3 14 3.5 14C5.7 14 7 12.4 7 9.2L7 -1.2"),
+        'X' to Glyph(7.2f, "M0 -1.2L7.2 15.2M7.2 -1.2L0 15.2"),
+        '/' to Glyph(3f, "M0 15.2L3 -1.2"),
+    )
 }
 
 // P4 HOME と同じ大きいタイル:番号・絵・角文字・色の帯に日本語(横幅いっぱいの正方形)
@@ -254,7 +287,8 @@ class PopTile(ctx: Context, private val number: Int, private val title: String, 
         shape(c, paths[2], base, 0f)
         shape(c, paths[3], base, icon.width)
         c.restore()
-        PopGlyphs.draw(c, title, 58f, 90f, 90f, 2.7f, if (solid) Pop.ORANGE else Color.WHITE, 1.75f)
+        PopType.draw(c, title, 58f, 82f, 92f, 1.2f, if (solid) Pop.ORANGE else Color.WHITE, if (solid) Pop.YELLOW else color,
+            if (solid) Pop.INK else Color.WHITE)
         quad(c, if (solid) Pop.YELLOW else color, 10f, 96f, 108f, 94f, 106f, 109.5f, 8f, 111.5f)
         p.style = Paint.Style.FILL
         p.color = Pop.INK
@@ -289,8 +323,7 @@ class PopTitle(ctx: Context, private val title: String, private val subtitle: St
         c.rotate(-0.8f, w / 2, h / 2)
         val band = if (hasBand) dp * 30 else 0f
         val room = h - band - dp * (if (hasBand) 44 else 32)
-        val u = min(room / 6f, (w - dp * 50) / (title.length * PopGlyphs.ADVANCE - 2.1f))
-        PopGlyphs.draw(c, title, w / 2, dp * 16 + (room + 6 * u) / 2, w - dp * 50, room / 6f, Color.WHITE)
+        PopType.draw(c, title, w / 2, dp * 14 + room / 2, w - dp * 50, room / 17f, Color.WHITE, Pop.YELLOW)
         if (hasBand) {
             val b = h - dp * 14
             fill.color = Pop.YELLOW

@@ -41,22 +41,15 @@ class PlayerActivity : AppCompatActivity() {
             setPadding(ui.px(10), ui.px(4), ui.px(10), ui.px(4))
             setBackgroundColor(Theme.BG)
         }
-        fun barButton(t: String, color: Int, onTap: () -> Unit) = TextView(this).apply {
-            text = t; textSize = 14f
-            typeface = ui.monoBold
-            setTextColor(color)
-            setPadding(ui.px(10), ui.px(6), ui.px(10), ui.px(6))
-            setOnClickListener { onTap() }
-        }
         fun spacer() = View(this).also { bar.addView(it, LinearLayout.LayoutParams(0, 1, 1f)) }
-        bar.addView(barButton("◀ 戻る", Theme.CYAN) { if (web.canGoBack()) web.goBack() })
+        bar.addView(ui.word("BACK", Theme.CYAN, 40) { if (web.canGoBack()) web.goBack() })
         spacer()
         bar.addView(TextView(this).apply {
             text = "NEON//LINGUA"; textSize = 12f
             typeface = ui.mono; setTextColor(Theme.YELLOW)
         })
         spacer()
-        bar.addView(barButton("■ 終了", Theme.RED) { quit() })
+        bar.addView(ui.word("END", Theme.RED, 40) { quit() })
         root.addView(bar)
 
         // YouTube(スマホ版サイト)。リンクはこの画面の中で開く
@@ -78,7 +71,7 @@ class PlayerActivity : AppCompatActivity() {
         captionArea = FrameLayout(this).apply { setBackgroundColor(Theme.BG) }
         root.addView(captionArea, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, captionRatio))
         captionArea.addView(TextView(this).apply {
-            text = "> 字幕を準備中…"; textSize = 16f
+            text = "準備中…"; textSize = 16f
             typeface = ui.mono; setTextColor(Theme.YELLOW)
             setPadding(ui.px(16), ui.px(16), ui.px(16), ui.px(16))
         })
@@ -86,7 +79,7 @@ class PlayerActivity : AppCompatActivity() {
 
         CaptionService.onEmbeddedReady = { v -> runOnUiThread { attachCaption(v) } }
         CaptionService.embeddedView?.let { attachCaption(it) }
-        // 字幕の「■ 終了」で止まったら、この画面も閉じる
+        // 字幕の「END」で止まったら、この画面も閉じる
         CaptionService.onStopped = { runOnUiThread { finishAndRemoveTask() } }
 
         // 戻る操作はまずYouTubeの中で戻る

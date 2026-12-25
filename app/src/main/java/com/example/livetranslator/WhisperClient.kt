@@ -8,6 +8,7 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import kotlin.concurrent.thread
 
 // 同じLANのPCで動く whisper.cpp のサーバーに、1文ぶんの音声を聞き取り直してもらう
 // 間に合わないときは待たずに null を返し、端末内(Vosk)の聞き取りをそのまま使う
@@ -21,26 +22,31 @@ class WhisperClient {
         private const val SAMPLE_RATE = 16000
         private const val CONNECT_MS = 500
         private const val READ_MS = 1000          // 字幕に間に合わない結果は待たない
+        private const val READ_AHEAD_MS = 2500    // 音を先読みしているときは、もう少し待てる
         private const val TEST_MS = 10_000
-        private const val RETRY_MS = 15_000L      // 失敗したとき、次に試すまでの時間
+        private const val FIRST_RETRY_MS = 2_000L // 失敗したとき、次に試すまでの時間
+        private const val RETRY_MS = 15_000L      // 3回続けて失敗したとき(PCの停止中・外出先など)
         private const val SHORT_CONTEXT = 768     // 約15秒ぶん。短い音声はこれで速くなる
         private const val SHORT_SAMPLES = 14 * SAMPLE_RATE
 
-        fun baseUrl(address: String): String {
-            val a = Prefs.cleanAddress(address).trimEnd('/')
-            val url = if (a.contains("://")) a else "http://$a"
-            return if (Regex(":\\d+$").containsMatchIn(url)) url else "$url:$DEFAULT_PORT"
-        }
+        fun baseUrl(address: String) = Prefs.serverUrl(address, DEFAULT_PORT)
     }
 
     @Volatile private var nextTry = 0L
+    @Volatile private var failures = 0
 
-    fun transcribe(address: String, pcm: ShortArray): Result? {
+    // PCの Whisper は使うときだけ動くので、最初の文が来る前に起こしておく
+    fun warmUp(address: String) {
+        thread(isDaemon = true) { try { test(address) } catch (_: Exception) {} }
+    }
+
+    fun transcribe(address: String, pcm: ShortArray, ahead: Boolean): Result? {
         if (SystemClock.elapsedRealtime() < nextTry) return null
         return try {
-            request(address, pcm, READ_MS)
+            request(address, pcm, if (ahead) READ_AHEAD_MS else READ_MS).also { failures = 0 }
         } catch (_: Exception) {
-            nextTry = SystemClock.elapsedRealtime() + RETRY_MS
+            failures++
+            nextTry = SystemClock.elapsedRealtime() + if (failures < 3) FIRST_RETRY_MS else RETRY_MS
             null
         }
     }

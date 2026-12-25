@@ -2,7 +2,9 @@ package com.example.livetranslator
 
 import android.app.Activity
 import android.content.res.ColorStateList
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Paint
 import android.graphics.Typeface
 import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
@@ -12,8 +14,10 @@ import android.view.Gravity
 import android.view.View
 import android.widget.Button
 import android.widget.EditText
+import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
+import android.widget.PopupWindow
 import android.widget.AdapterView
 import android.widget.ArrayAdapter
 import android.widget.SeekBar
@@ -27,9 +31,10 @@ class CyberUi(private val act: Activity) {
     private val dp = act.resources.displayMetrics.density
     fun px(v: Int) = (v * dp).toInt()
 
-    val mono: Typeface = if (Theme.pop) Typeface.DEFAULT_BOLD else Typeface.MONOSPACE
-    val monoBold: Typeface = if (Theme.pop) Typeface.DEFAULT_BOLD else Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+    val mono: Typeface = if (Theme.pop) Typeface.DEFAULT_BOLD else if (Theme.fx) Typeface.MONOSPACE else Typeface.DEFAULT
+    val monoBold: Typeface = if (Theme.fx) Typeface.create(Typeface.MONOSPACE, Typeface.BOLD) else Typeface.DEFAULT_BOLD
     private var cards = 0   // 札の傾きを交互に変えるための番号
+    var evenCards = false   // 札の傾きをそろえる(表のように並べる画面用)
     val full = LinearLayout.LayoutParams.MATCH_PARENT
     val wrap = LinearLayout.LayoutParams.WRAP_CONTENT
 
@@ -37,13 +42,15 @@ class CyberUi(private val act: Activity) {
     fun box(fill: Int, stroke: Int, strokeW: Int = 2): Drawable {
         if (Theme.pop) {
             val edge = if (stroke == Theme.YELLOW || stroke == Theme.DIM2 || stroke == Theme.BG) stroke else Theme.WHITE
-            return PopCard(dp, if (Color.alpha(fill) == 0) Theme.BG else fill, edge, cards++)
+            return PopCard(dp, if (Color.alpha(fill) == 0) Theme.BG else fill, edge, if (evenCards) 0 else cards++)
         }
-        return GradientDrawable().apply { setColor(fill); setStroke(px(strokeW), stroke) }
+        if (Theme.fx) return CyberPanel(dp, fill, stroke, dp * strokeW)
+        return GradientDrawable().apply { setColor(fill); setStroke(px(strokeW), stroke); if (!Theme.fx) cornerRadius = dp * 6 }
     }
 
     // 見出しの小さな札(背景が明るいテーマで文字を読めるようにする)
     private fun tag(v: TextView, color: Int) = v.apply {
+        if (Theme.fx) { background = CyberLine(dp, Theme.CYAN); setPadding(0, 0, 0, px(6)) }
         if (!Theme.pop) return@apply
         setTextColor(color)
         background = PopCard(dp, Theme.BG, Theme.BG, cards++)
@@ -66,17 +73,17 @@ class CyberUi(private val act: Activity) {
     // 画面全体(縦に並べる+スクロール)。root に部品を追加していく
     // tiles:大きいタイルを並べる画面か(ペルソナ4風の背景だけが変わる)
     fun screen(tiles: Boolean = false): Pair<ScrollView, LinearLayout> {
-        // 札を並べる画面では、上のアプリ名のバーを出さない
-        if (Theme.pop) (act as? AppCompatActivity)?.supportActionBar?.hide()
+        // 上のアプリ名のバーは出さない(見出しと重なるため)
+        (act as? AppCompatActivity)?.supportActionBar?.hide()
         act.window.statusBarColor = Theme.BG   // 時計などが読めるよう、どのテーマでも暗い色
         act.window.navigationBarColor = Theme.BG
         val root = LinearLayout(act).apply {
             orientation = LinearLayout.VERTICAL
-            if (!Theme.pop) setBackgroundColor(Theme.BG)
             setPadding(px(24), px(40), px(24), px(24))
         }
         val scroll = ScrollView(act).apply {
-            if (Theme.pop) background = PopBackdrop(dp, tiles) else setBackgroundColor(Theme.BG)
+            background = if (Theme.pop) PopBackdrop(dp, tiles) else if (Theme.fx) CyberBackdrop(dp, if (tiles) 1f else 0.45f)
+                else android.graphics.drawable.ColorDrawable(Theme.BG)
             isFillViewport = true
             addView(root)
         }
@@ -89,12 +96,15 @@ class CyberUi(private val act: Activity) {
             root.addView(PopTitle(act, title, subtitle), LinearLayout.LayoutParams(full, wrap).apply { bottomMargin = px(16) })
             return
         }
+        if (Theme.fx) {
+            root.addView(CyberTitle(act, title, subtitle), LinearLayout.LayoutParams(full, wrap).apply { bottomMargin = px(12) })
+            return
+        }
         root.addView(TextView(act).apply {
             text = title
             textSize = 30f
             typeface = monoBold
             setTextColor(Theme.YELLOW)
-            setShadowLayer(12f, 0f, 0f, Theme.RED)
             letterSpacing = 0.05f
         })
         root.addView(TextView(act).apply {
@@ -161,6 +171,78 @@ class CyberUi(private val act: Activity) {
         setOnClickListener { onTap() }
     }
 
+    // 画面を移るボタン(HOME・BACK・END など)。言葉はどのテーマでも同じ
+    fun word(t: String, color: Int, tall: Int = 46, onTap: () -> Unit): View =
+        (if (Theme.pop) PopWord(act, t, false, tall = tall, color = color) else TextView(act).apply {
+            text = t; textSize = 16f; typeface = monoBold; setTextColor(color)
+            gravity = Gravity.CENTER
+            minHeight = px(tall)
+            background = box(Theme.PANEL, color, 1)
+            setPadding(px(14), px(6), px(14), px(6))
+        }).apply { setOnClickListener { onTap() } }
+
+    // 部品の右端に「i」の丸いアイコンを付ける。押すと、その場に説明の札が出る(外側を押すと消える)
+    fun withInfo(v: View, note: String) = FrameLayout(act).apply {
+        v.setPadding(v.paddingLeft, v.paddingTop, px(34), v.paddingBottom)
+        addView(v, FrameLayout.LayoutParams(full, full))
+        val onCard = v.background != null   // 札の上は明るい色、背景に直接置くときは濃い色
+        addView(object : View(act) {
+            private val p = Paint(Paint.ANTI_ALIAS_FLAG)
+            // 高さは隣の部品に合わせる(自分からは広がらない)
+            override fun onMeasure(w: Int, h: Int) = setMeasuredDimension(MeasureSpec.getSize(w),
+                if (MeasureSpec.getMode(h) == MeasureSpec.EXACTLY) MeasureSpec.getSize(h) else 0)
+            override fun onDraw(c: Canvas) {
+                val x = width - px(20).toFloat()
+                val y = height / 2f - if (Theme.pop) dp * 1.5f else 0f
+                p.color = if (onCard || !Theme.pop) Theme.CYAN else Pop.INK
+                c.drawCircle(x, y, dp * 9, p)
+                p.color = if (onCard || !Theme.pop) Theme.BG else Theme.YELLOW
+                c.drawCircle(x, y - dp * 4.4f, dp * 1.6f, p)
+                c.drawRect(x - dp * 1.4f, y - dp * 1.6f, x + dp * 1.4f, y + dp * 5.6f, p)
+            }
+        }.apply {
+            contentDescription = "説明"
+            elevation = dp * 8   // ボタンより手前に置く
+            outlineProvider = null
+            setOnClickListener { showNote(it, note) }
+        }, FrameLayout.LayoutParams(px(38), full, Gravity.END))
+    }
+
+    // 大きいボタンの右上に「i」を付ける。印だけが説明を開き、ほかの場所はボタンのまま
+    fun withDot(v: View, note: String, dot: Int, mark: Int) = FrameLayout(act).apply {
+        addView(v, FrameLayout.LayoutParams(full, wrap))
+        addView(object : View(act) {
+            private val p = Paint(Paint.ANTI_ALIAS_FLAG)
+            override fun onDraw(c: Canvas) {
+                val x = width / 2f; val y = height / 2f
+                p.color = dot; c.drawCircle(x, y, dp * 10, p)
+                p.color = mark; c.drawCircle(x, y - dp * 5.4f, dp * 1.9f, p)
+                c.drawRect(x - dp * 1.7f, y - dp * 2, x + dp * 1.7f, y + dp * 6.8f, p)
+            }
+        }.apply {
+            contentDescription = "説明"
+            setOnClickListener { showNote(it, note) }
+        }, FrameLayout.LayoutParams(px(48), px(48), Gravity.TOP or Gravity.END))
+    }
+
+    private fun showNote(anchor: View, note: String) {
+        val text = TextView(act).apply {
+            this.text = note
+            textSize = 14f
+            typeface = mono
+            setTextColor(Theme.WHITE)
+            setLineSpacing(0f, 1.2f)
+            maxWidth = px(320)
+            background = box(Theme.PANEL, Theme.CYAN, 2)
+            setPadding(px(16), px(12), px(18), px(16))
+        }
+        PopupWindow(text, wrap, wrap, true).apply {
+            setBackgroundDrawable(GradientDrawable())
+            isOutsideTouchable = true
+            showAsDropDown(anchor, 0, 0, Gravity.END)
+        }
+    }
+
     // 普通の入力欄(アドレスなど)
     fun textField(hint: String, value: String) = EditText(act).apply {
         this.hint = hint
@@ -168,7 +250,7 @@ class CyberUi(private val act: Activity) {
         typeface = mono
         setTextColor(Theme.WHITE)
         setHintTextColor(Theme.DIM)
-        background = box(Theme.PANEL, Theme.RED, 1)
+        background = box(Theme.PANEL, if (Theme.fx) Theme.RED else Theme.DIM, 1)
         setPadding(px(12), px(10), px(12), px(10))
         setSingleLine()
         inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
@@ -182,10 +264,11 @@ class CyberUi(private val act: Activity) {
         typeface = mono
         setTextColor(Theme.WHITE)
         setHintTextColor(Theme.DIM)
-        background = box(Theme.PANEL, Theme.RED, 1)
+        background = box(Theme.PANEL, if (Theme.fx) Theme.RED else Theme.DIM, 1)
         setPadding(px(12), px(10), px(12), px(10))
         setSingleLine()
         inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+        typeface = mono   // パスワード用の入力欄にすると、書体が変わるため
         transformationMethod = AsteriskMask
         setText(value)
     }
@@ -196,7 +279,7 @@ class CyberUi(private val act: Activity) {
         progress = (value - min).coerceIn(0, max - min)
         progressTintList = ColorStateList.valueOf(if (Theme.pop) Pop.INK else Theme.YELLOW)
         thumbTintList = ColorStateList.valueOf(if (Theme.pop) Pop.INK else Theme.CYAN)
-        progressBackgroundTintList = ColorStateList.valueOf(if (Theme.pop) Pop.INK else Theme.RED)
+        progressBackgroundTintList = ColorStateList.valueOf(if (Theme.pop) Pop.INK else if (Theme.fx) Theme.RED else Theme.DIM)
         setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
             override fun onProgressChanged(sb: SeekBar, p: Int, fromUser: Boolean) = onChange(p + min, fromUser)
             override fun onStartTrackingTouch(sb: SeekBar) {}
@@ -235,15 +318,6 @@ class CyberUi(private val act: Activity) {
         shape = GradientDrawable.OVAL
         setColor(color)
         if (selected) setStroke(px(3), Color.WHITE) else setStroke(px(1), Theme.DIM2)
-    }
-
-    // 画面の一番下の小さな文字
-    fun footer() = TextView(act).apply {
-        text = "SYS://LINGUA_CHIP  STATUS: ONLINE"
-        textSize = 11f
-        typeface = mono
-        setTextColor(if (Theme.pop) Pop.INK else Theme.DIM)
-        setPadding(0, px(24), 0, 0)
     }
 }
 
