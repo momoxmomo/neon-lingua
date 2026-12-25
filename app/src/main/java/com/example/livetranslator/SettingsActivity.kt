@@ -13,6 +13,7 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AppCompatActivity
+import java.io.IOException
 import kotlin.concurrent.thread
 
 // 詳細設定画面(表示・翻訳API・字幕の色)
@@ -21,6 +22,8 @@ class SettingsActivity : AppCompatActivity() {
     companion object {
         const val EXTRA_FROM_OVERLAY = "from_overlay"   // 字幕ウィンドウから開いたか
         private const val YOUTUBE = "com.google.android.youtube"
+        private const val TEST_TEXT = "hey guys welcome back to the stream"
+        private const val TEST_ALL_MS = 95_000L   // LM Studio のモデルの読み込みを待つ時間より少し長く
     }
 
     private lateinit var geminiInput: EditText
@@ -165,7 +168,7 @@ class SettingsActivity : AppCompatActivity() {
 
         // ---------- 自宅のPC(翻訳は LM Studio、聞き取りは whisper.cpp。使えないときは上の翻訳APIや端末内の Vosk) ----------
         section("■ 自宅のPC")
-        fun testButton(note: String, onTap: () -> Unit) = ui.withInfo(ui.button("TEST", Theme.PANEL, Theme.CYAN, Theme.CYAN, 15f, onTap).apply {
+        fun testButton(note: String, label: String = "TEST", onTap: () -> Unit) = ui.withInfo(ui.button(label, Theme.PANEL, Theme.CYAN, Theme.CYAN, 15f, onTap).apply {
             minHeight = 0; minimumHeight = 0; minWidth = 0; minimumWidth = 0
             setPadding(ui.px(8), ui.px(10), ui.px(10), ui.px(10))
         }, note)
@@ -199,6 +202,20 @@ class SettingsActivity : AppCompatActivity() {
             testButton("PCのWhisperに接続できるか確かめます。成功すると、Whisperがオンになります。") {
             testWhisper(result) { if (!prefs.getBoolean(Prefs.USE_WHISPER, false)) whisperToggle.performClick() }
         } to 0f)
+        // 登録したものを、まとめて確かめる(オン・オフは変えない)
+        val summary = small("", 14f, Theme.DIM3).apply {
+            background = ui.box(Theme.PANEL, Theme.DIM2, 1)
+            setPadding(ui.px(12), ui.px(10), ui.px(12), ui.px(10))
+        }
+        row(ui.withInfo(small("登録したサーバー", 14f, Theme.YELLOW).apply {
+            background = ui.box(Theme.PANEL, Theme.DIM2, 1)
+            setPadding(ui.px(12), ui.px(10), ui.px(12), ui.px(10))
+        }, "ローカルLLM・Whisper・Gemini・DeepLのうち、IPアドレスかAPIキーを入力したものを確かめます。") to 1f,
+            summary to 2f,
+            testButton("入力したサーバーを、まとめて同時に確かめます。オンとオフは変わりません。GeminiとDeepLは、無料枠を1文ぶん使います。", "TEST ALL") {
+            testAll(summary, result)
+        } to 0f)
+        summary.text = "まとめて確かめます"
         add(result)
 
         // ---------- このアプリについて(押すと開く) ----------
@@ -231,6 +248,47 @@ class SettingsActivity : AppCompatActivity() {
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() = close()
         })
+    }
+
+    // 入力したサーバーを全部同時に確かめ、サーバーごとの結果を1行ずつ出す
+    private var testing = false
+    private fun testAll(summary: TextView, result: TextView) {
+        if (testing) return
+        val address = Prefs.cleanAddress(addressInput.text.toString())
+        val model = modelInput.text.toString().trim().ifBlank { Prefs.DEFAULT_LOCAL_MODEL }
+        val whisper = Prefs.cleanAddress(whisperInput.text.toString()).ifBlank { Prefs.defaultWhisperAddress(address) }
+        val gKey = geminiInput.text.toString().trim()
+        val dKey = deeplInput.text.toString().trim()
+        val tone = Prefs.tone(Prefs.of(this))
+        val jobs = listOfNotNull(
+            if (address.isBlank()) null else ServerTest.Job("ローカルLLM") { LocalLlmClient().test(address, model, tone) },
+            if (whisper.isBlank()) null else ServerTest.Job("Whisper") { WhisperClient().test(whisper); "" },
+            if (gKey.isBlank()) null else ServerTest.Job("Gemini") {
+                GeminiClient().translate(gKey, TEST_TEXT, "", tone) ?: throw IOException("APIキーと無料枠を確かめてください") },
+            if (dKey.isBlank()) null else ServerTest.Job("DeepL") {
+                DeepLClient().translate(dKey, TEST_TEXT, "", tone) ?: throw IOException("APIキーと無料枠を確かめてください") },
+        )
+        if (jobs.isEmpty()) { summary.text = "IPアドレスかAPIキーを入力してください"; return }
+        testing = true
+        val lines = jobs.map { "… ${it.name}: 接続中" }.toMutableList()
+        var done = 0
+        var good = 0
+        summary.text = "接続中… 0/${jobs.size}"
+        result.text = lines.joinToString("\n")
+        val start = SystemClock.elapsedRealtime()
+        ServerTest.runAll(jobs, TEST_ALL_MS) { i, r ->
+            val sec = "%.1f秒".format((SystemClock.elapsedRealtime() - start) / 1000.0)
+            runOnUiThread {
+                if (isDestroyed) return@runOnUiThread
+                done++
+                if (r.ok) good++
+                lines[i] = if (r.ok) "○ ${r.name}: 接続できました($sec) ${r.message}".trim() else "✕ ${r.name}: 接続できません(${r.message})"
+                result.text = lines.joinToString("\n")
+                val all = done == jobs.size
+                summary.text = if (all) "${jobs.size}件のうち${good}件に接続できました" else "接続中… $done/${jobs.size}"
+                if (all) testing = false
+            }
+        }
     }
 
     // 接続テスト:1文を2回訳させる(1回目はモデルの読み込みを含むので、2回目の時間を表示する)
