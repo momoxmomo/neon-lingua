@@ -85,6 +85,12 @@ class CaptionService : Service() {
         private const val RESET = -100
         private const val MAX_SEGMENT = SAMPLE_RATE * 14   // 1文としてためる音声の上限
         private const val PRE_ROLL = SAMPLE_RATE * 2       // 話し始めの前に残しておく音声
+        // 英語以外は端末内の認識が当てにならないので、音の大きさで区切る
+        private const val VOICE_LEVEL = 250.0              // これより大きければ、何か鳴っている
+        private const val VOICE_MIN = SAMPLE_RATE * 6 / 10 // 鳴った時間がこれ未満なら、文とみなさない
+        private const val PAUSE = SAMPLE_RATE / 2          // この長さの間があいたら区切る
+        private const val SOUND_MIN = SAMPLE_RATE * 2
+        private const val SOUND_MAX = SAMPLE_RATE * 8
         private const val MAX_LINES = 10               // 字幕に表示する最大行数
         private const val CONTEXT_LINES = 3            // 翻訳の文脈として渡す直前の英文の数
         private const val SHOW_PARTIAL = true          // 話し中の文字起こしをリアルタイムで表示するか
@@ -162,6 +168,8 @@ class CaptionService : Service() {
     private val history = ArrayDeque<Line>()           // 確定した文
     private val recentEnglish = ArrayDeque<String>()   // 文脈用の直前の英文
     private var lastPartial = ""
+    @Volatile private var foreign = false              // 直前の文が英語以外だった(PCの Whisper の判定)
+    private var missed = 0                             // Whisper が続けて応答しなかった回数
     private var partialEn = ""                         // 話し中の英語
     private var lineNo = 0
 
@@ -245,6 +253,7 @@ class CaptionService : Service() {
             }, main)
         }
 
+        Route.load(this)
         setStatus("音声認識(Vosk)を起動中…")
         prepareTranslator()
         if (Prefs.useWhisper(prefs)) whisper.warmUp(Prefs.whisperAddress(prefs))
@@ -350,19 +359,23 @@ class CaptionService : Service() {
             val segment = AudioSegment(MAX_SEGMENT)   // PCで聞き取り直すための音声
             val slack = if (direct) 4 else 0          // 先読みしているので、少し長い文のまま訳せる
             var loud = 0.0                            // 今の文の、おおよその声の大きさ
+            var voiced = 0                            // 今の文で、音が鳴っていた長さ
+            var quiet = 0                             // 続いている静かな長さ
             val buf = ShortArray(SAMPLE_RATE / 10)   // 0.1秒ずつ読む(小さいほど低遅延)
             var silentSince = System.currentTimeMillis()
             var warned = false
             while (running) {
                 val n = read(buf)
                 if (n == RESET) {                     // 再生位置が変わった:前の文を捨てる
-                    rec.reset(); segment.take(); loud = 0.0; speechAt = -1L
+                    rec.reset(); segment.take(); loud = 0.0; speechAt = -1L; voiced = 0; quiet = 0
                     main.post { history.clear(); recentEnglish.clear(); renderLines() }
                 }
                 if (n <= 0) continue
                 val usePc = Prefs.useWhisper(prefs)
                 val level = rms(buf, n)
                 segment.add(buf, n)
+                if (level > VOICE_LEVEL) voiced += n
+                quiet = if (level < maxOf(VOICE_LEVEL, loud * 0.25)) quiet + n else 0
 
                 // 無音チェック:取り込みを拒否されていると、ずっと無音になる
                 if (level > 50) {
@@ -377,18 +390,32 @@ class CaptionService : Service() {
                     val at = if (!direct) 0L else DirectAudio.offsetMs + (if (speechAt >= 0) speechAt else chunkAt)
                     loud = 0.0
                     speechAt = -1L
+                    voiced = 0
+                    quiet = 0
                     onFinal(text, if (usePc) pcm else null, at)
                 }
                 if (rec.acceptWaveForm(buf, n)) {
-                    finish(JSONObject(rec.result).optString("text"))
+                    val text = JSONObject(rec.result).optString("text")
+                    // PCで聞き取るときは、端末内で何も聞き取れなくても音声を捨てない(英語以外かもしれない)
+                    if (!usePc || (text.isNotBlank() && !foreign)) finish(text)
                 } else {
                     val partial = JSONObject(rec.partialResult).optString("partial")
-                    if (partial.isBlank()) segment.keepLast(PRE_ROLL)
+                    // 端末内の認識が使えない文は、音の大きさで区切る
+                    val bySound = usePc && (foreign || partial.isBlank())
+                    if (partial.isBlank() && !(usePc && voiced > 0)) segment.keepLast(PRE_ROLL)
                     else if (speechAt < 0) speechAt = chunkAt - 400   // 認識は少し遅れて始まる
+                    if (usePc && partial.isBlank() && voiced < VOICE_MIN && quiet > PAUSE * 4) { voiced = 0; speechAt = -1L; segment.keepLast(PRE_ROLL) }
                     loud = maxOf(loud * 0.98, level)
                     // 切れ目なく話し続ける配信向け:一定の語数で強制的に区切る
                     val words = partial.split(" ").size
                     // 先読みの長さに収まるように、長い文は7秒で区切る
+                    if (bySound) {
+                        if (voiced >= VOICE_MIN && ((quiet >= PAUSE && segment.size > SOUND_MIN) || segment.size > SOUND_MAX)) {
+                            rec.reset()
+                            finish("")
+                        }
+                        continue
+                    }
                     val cut = if (direct && speechAt >= 0 && chunkAt - speechAt > 7000) true else if (usePc) words >= HARD_WORDS + slack || (words >= SOFT_WORDS + slack && level < loud * 0.25) ||
                         (partial.isNotBlank() && segment.size > MAX_SEGMENT - SAMPLE_RATE)
                     else words >= MAX_WORDS
@@ -401,14 +428,14 @@ class CaptionService : Service() {
 
     // 話し中:英語の文字起こしだけをリアルタイムで表示(翻訳は文が確定してから)
     private fun onPartial(text: String) {
-        if (direct || !SHOW_PARTIAL || text.isBlank() || text == lastPartial) return
+        if (direct || foreign || !SHOW_PARTIAL || text.isBlank() || text == lastPartial) return
         lastPartial = text
         main.post { partialEn = text; startTicker() }
     }
 
     private fun onFinal(text: String, pcm: ShortArray?, showAt: Long) {
         lastPartial = ""
-        if (text.isBlank()) return
+        if (text.isBlank() && pcm == null) return
         main.post {
             // 早送り・巻き戻しの前に聞き取った文は出さない
             val now = if (direct) DirectAudio.clock?.invoke() else null
@@ -441,9 +468,14 @@ class CaptionService : Service() {
 
     // 確定した文:端末内の聞き取りをすぐ出し、PCの Whisper が使えるなら聞き取り直してから訳す
     private fun addLine(text: String, pcm: ShortArray?, showAt: Long) {
-        val line = Line(text, showAt)
-        history.addLast(line)
-        while (history.size > MAX_LINES + (if (direct) 12 else 0)) history.removeFirst()
+        // 英語以外のときの端末内の聞き取りは当てにならないので、PCの結果が来てから出す
+        val provisional = pcm == null || (text.isNotBlank() && !foreign)
+        val line = Line(if (provisional) text else "", showAt)
+        fun show() {
+            history.addLast(line)
+            while (history.size > MAX_LINES + (if (direct) 12 else 0)) history.removeFirst()
+        }
+        if (provisional) show()
         partialEn = ""
         startTicker()
         if (pcm == null) { heard(VOSK, 0); translateLine(line, true); return }
@@ -456,6 +488,13 @@ class CaptionService : Service() {
             main.post {
                 if (!running) return@post
                 if (heard == null) heard("$VOSK ※Whisperは応答なし", 0) else heard("Whisper(PC)", ms)
+                if (heard != null && heard.text.isNotBlank()) foreign = heard.language != "english"
+                missed = if (heard == null) missed + 1 else 0
+                if (missed >= 3) foreign = false               // PCが使えないときは、端末内(英語)の表示に戻す
+                if (!provisional) {
+                    if (heard == null || heard.text.isBlank()) return@post
+                    show()
+                }
                 when {
                     heard == null -> translateLine(line, true)        // 間に合わない:端末内の聞き取りで訳す
                     heard.text.isBlank() -> history.remove(line)      // 話し声ではなかった
@@ -494,7 +533,7 @@ class CaptionService : Service() {
                 val began = SystemClock.elapsedRealtime()
                 var by = ""
                 fun viaGemini() = if (gKey.isNotBlank()) gemini.translate(gKey, text, context, tone)?.also { by = "${GeminiClient.MODEL}(ネット)" } else null
-                fun viaDeepl() = if (dKey.isNotBlank()) deepl.translate(dKey, text, context, tone)?.also { by = "DeepL(ネット)" } else null
+                fun viaDeepl() = if (dKey.isNotBlank()) deepl.translate(dKey, text, context, tone, english)?.also { by = "DeepL(ネット)" } else null
                 val ja = (if (useLocal) local.translate(address, localModel, text, context, tone)?.also { by = "${localModel.substringAfterLast('/').removeSuffix(".gguf")}(PC)" } else null)
                     ?: (if (deeplFirst) viaDeepl() ?: viaGemini() else viaGemini() ?: viaDeepl())
                 val ms = SystemClock.elapsedRealtime() - began

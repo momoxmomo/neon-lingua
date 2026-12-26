@@ -8,7 +8,7 @@ import java.net.URL
 // DeepL API で1文を翻訳する(失敗したら null を返し、ML Kitの訳がそのまま残る)
 class DeepLClient {
 
-    fun translate(apiKey: String, text: String, context: String, tone: Int): String? {
+    fun translate(apiKey: String, text: String, context: String, tone: Int, english: Boolean = true): String? {
         // 無料版のキーは末尾が「:fx」で、接続先が違う
         val host = if (apiKey.trim().endsWith(":fx")) "api-free.deepl.com" else "api.deepl.com"
         return try {
@@ -22,10 +22,11 @@ class DeepLClient {
 
             val body = JSONObject()
                 .put("text", JSONArray().put(text))
-                .put("source_lang", "EN")
                 .put("target_lang", "JA")
                 // 「まじめ」は丁寧語、それ以外はくだけた口調(DeepLにワル口調はないので、ふつうと同じ)
                 .put("formality", if (tone == Prefs.TONE_SERIOUS) "prefer_more" else "prefer_less")
+            // 英語以外(韓国語など)は、DeepL に言語を判定させる
+            if (english) body.put("source_lang", "EN")
             // 文脈は翻訳されず、訳の参考にだけ使われる
             if (context.isNotBlank()) body.put("context", context)
 

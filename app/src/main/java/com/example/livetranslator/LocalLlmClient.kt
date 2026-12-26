@@ -56,6 +56,7 @@ class LocalLlmClient {
             request(address, model, text, context, tone, TRANSLATE_MS)
         } catch (_: Exception) {
             readyFor = ""                         // 次の文で準備からやり直す
+            Route.forget()                        // 回線が変わったかもしれないので、道も選び直す
             null
         }
     }
@@ -93,11 +94,9 @@ class LocalLlmClient {
     }
 
     private fun post(address: String, body: JSONObject, readMs: Int): Pair<Int, String> {
-        val conn = URL("${baseUrl(address)}/api/v1/chat").openConnection() as HttpURLConnection
+        val conn = Route.open(URL("${baseUrl(address)}/api/v1/chat"), CONNECT_MS, readMs)
         try {
             conn.requestMethod = "POST"
-            conn.connectTimeout = CONNECT_MS
-            conn.readTimeout = readMs
             conn.doOutput = true
             conn.setRequestProperty("Content-Type", "application/json")
             conn.outputStream.use { it.write(body.toString().toByteArray()) }

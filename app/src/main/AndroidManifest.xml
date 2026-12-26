@@ -34,6 +34,7 @@
         <!-- 字幕の画面から開いたときは別のタスクにして、閉じたら元のYouTubeに戻れるようにする -->
         <activity
             android:name=".SettingsActivity"
+            android:theme="@style/PanelWindow"
             android:exported="false"
             android:taskAffinity=""
             android:excludeFromRecents="true" />

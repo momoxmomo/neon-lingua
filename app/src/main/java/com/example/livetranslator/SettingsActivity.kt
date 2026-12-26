@@ -127,7 +127,9 @@ class SettingsActivity : AppCompatActivity() {
         }
         swatches.forEach { (v, c) ->
             v.setOnClickListener { prefs.edit().putInt(item.key, c).apply(); refresh() }
-            swatchRow.addView(v, LinearLayout.LayoutParams(ui.px(29), ui.px(29)).apply { marginEnd = ui.px(6) })
+            // 縦に積む画面では、窓の幅に全部の丸が収まる大きさにする(窓は画面の9割、左右の余白が32dp)
+            val dot = if (wide) 29 else ((resources.configuration.screenWidthDp * 0.9f - 32).toInt() / swatches.size - 6).coerceAtMost(29)
+            swatchRow.addView(v, LinearLayout.LayoutParams(ui.px(dot), ui.px(dot)).apply { marginEnd = ui.px(6) })
         }
         row(ui.withInfo(ui.dropdown(Theme.COLOR_ITEMS.map { it.title }, 0) { i -> item = Theme.COLOR_ITEMS[i]; refresh() },
                 "訳文か原文を選んでから、右の色を押すと、その文字の色が変わります。") to 1f,
@@ -248,6 +250,32 @@ class SettingsActivity : AppCompatActivity() {
             testWhisper(whisperResult) { if (!prefs.getBoolean(Prefs.USE_WHISPER, false)) whisperToggle.performClick() }
         } to 0f)
         add(whisperResult, 2)
+        // 外出先からの接続(自分用の版だけ)。初回のログインをすれば、あとは自動
+        Route.load(this)
+        Route.away?.let { away ->
+            val awayResult = resultLine()
+            row(ui.withInfo(small(if (away.ready) "外出先: 自動でつなぐ" else "外出先: 未登録", 14f, Theme.DIM3).apply {
+                background = ui.box(Theme.PANEL, Theme.DIM2, 1)
+                setPadding(ui.px(12), ui.px(10), ui.px(12), ui.px(10))
+            }, "自宅のPCに直接届かないときは、Tailscaleで自宅へつなぎます。自宅のPCは起動しておく必要があります。") to 3f,
+                testButton("初回だけ、Tailscaleにログインしてこの端末を登録します。", "LOGIN") {
+                    awayResult.visibility = View.VISIBLE
+                    awayResult.text = "確認中…"
+                    thread(isDaemon = true) {
+                        away.setup { message ->
+                            runOnUiThread {
+                                if (isDestroyed) return@runOnUiThread
+                                if (!message.startsWith("https://")) awayResult.text = message
+                                else {
+                                    awayResult.text = "ブラウザでログインしてから、この画面に戻ってください"
+                                    startActivity(Intent(Intent.ACTION_VIEW, android.net.Uri.parse(message)))
+                                }
+                            }
+                        }
+                    }
+                } to 0f)
+            add(awayResult, 2)
+        }
         // 登録したものを、まとめて確かめる(オン・オフは変えない)
         val summary = small("", 14f, Theme.DIM3).apply {
             background = ui.box(Theme.PANEL, Theme.DIM2, 1)
@@ -292,6 +320,10 @@ class SettingsActivity : AppCompatActivity() {
         add(about)
 
         setContentView(scroll)
+        setFinishOnTouchOutside(false)
+        // 窓だと分かるように、太い枠を付ける
+        scroll.foreground = android.graphics.drawable.GradientDrawable().apply { setStroke(ui.px(3), Theme.YELLOW) }
+        fitPanel()
 
         // 戻る操作も、左上のボタンと同じ動きにする
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
@@ -344,6 +376,7 @@ class SettingsActivity : AppCompatActivity() {
     // 接続テスト:1文を2回訳させる(1回目はモデルの読み込みを含むので、2回目の時間を表示する)
     private fun testLocal(result: TextView, onSuccess: () -> Unit) {
         result.visibility = View.VISIBLE
+        Route.forget()
         val address = Prefs.cleanAddress(addressInput.text.toString())
         val model = modelInput.text.toString().trim().ifBlank { Prefs.DEFAULT_LOCAL_MODEL }
         if (address.isBlank()) { result.text = "PCのIPアドレスを入力してください"; return }
@@ -410,6 +443,26 @@ class SettingsActivity : AppCompatActivity() {
         stopService(Intent(this, CaptionService::class.java))
         MainActivity.current?.finishAndRemoveTask()
         finishAndRemoveTask()
+    }
+
+    // 今の画面に重ねる窓の大きさ(周りを少し残す)
+    private fun fitPanel() {
+        val m = resources.displayMetrics
+        window.setLayout((m.widthPixels * 0.90f).toInt(), (m.heightPixels * 0.78f).toInt())
+    }
+
+    override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
+        super.onConfigurationChanged(newConfig)
+        fitPanel()
+    }
+
+    // 窓の外を押したら閉じる(BACK / HOME ボタンと同じ)
+    override fun onTouchEvent(e: android.view.MotionEvent): Boolean {
+        val d = window.decorView
+        val outside = e.action == android.view.MotionEvent.ACTION_OUTSIDE ||
+            (e.action == android.view.MotionEvent.ACTION_DOWN && (e.x < 0 || e.y < 0 || e.x > d.width || e.y > d.height))
+        if (outside) { close(); return true }
+        return super.onTouchEvent(e)
     }
 
     // 閉じる:字幕ウィンドウから開いたときは、YouTubeを前面(全画面)に戻してから閉じる

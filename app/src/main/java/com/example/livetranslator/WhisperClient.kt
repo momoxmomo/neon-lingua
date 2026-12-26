@@ -46,6 +46,7 @@ class WhisperClient {
             request(address, pcm, if (ahead) READ_AHEAD_MS else READ_MS).also { failures = 0 }
         } catch (_: Exception) {
             failures++
+            Route.forget()
             nextTry = SystemClock.elapsedRealtime() + if (failures < 3) FIRST_RETRY_MS else RETRY_MS
             null
         }
@@ -68,11 +69,9 @@ class WhisperClient {
         body.write(wav(pcm))
         write("\r\n--$boundary--\r\n")
 
-        val conn = URL("${baseUrl(address)}/inference").openConnection() as HttpURLConnection
+        val conn = Route.open(URL("${baseUrl(address)}/inference"), CONNECT_MS, readMs)
         try {
             conn.requestMethod = "POST"
-            conn.connectTimeout = CONNECT_MS
-            conn.readTimeout = readMs
             conn.doOutput = true
             conn.setFixedLengthStreamingMode(body.size())
             conn.setRequestProperty("Content-Type", "multipart/form-data; boundary=$boundary")

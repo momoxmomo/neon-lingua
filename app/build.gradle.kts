@@ -71,6 +71,7 @@ dependencies {
     implementation("androidx.core:core-ktx:1.13.1")
     implementation("androidx.activity:activity-ktx:1.9.1")
     if (mine) {
+        implementation(files("src/mine/libs/michi.aar"))   // 外出先からの接続(内蔵Tailscale)
         implementation("com.github.teamnewpipe:NewPipeExtractor:v0.27.2")
         implementation("androidx.media3:media3-exoplayer:1.4.1")
         implementation("androidx.media3:media3-exoplayer-hls:1.4.1")
