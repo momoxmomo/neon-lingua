@@ -95,7 +95,7 @@ tasks.register("copyApkToDesktop") {
     doLast { copyApk("outputs/apk/debug/app-debug.apk", "LiveTranslator.apk") }
 }
 tasks.register("copyReleaseApkToDesktop") {
-    doLast { copyApk("outputs/apk/release/app-release.apk", "NeonLingua-v$appVersion${if (mine) "-mine" else ""}.apk") }
+    doLast { copyApk("outputs/apk/release/app-release.apk", "NeonLingua${if (mine) "-me" else ""}-v$appVersion.apk") }
 }
 tasks.matching { it.name == "assembleDebug" }.configureEach { finalizedBy("copyApkToDesktop") }
 tasks.matching { it.name == "assembleRelease" }.configureEach { finalizedBy("copyReleaseApkToDesktop") }
