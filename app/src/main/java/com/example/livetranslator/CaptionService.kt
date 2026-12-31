@@ -299,7 +299,7 @@ class CaptionService : Service() {
             .setContentText("ENDを押すと終了します")
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
             .build()
-        startForeground(1, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
+        if (Build.VERSION.SDK_INT >= 29) startForeground(1, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION) else startForeground(1, notif)
     }
 
     // =====================================================================
@@ -1023,7 +1023,7 @@ class CaptionService : Service() {
         var pinchH = 0
         var pinchX = 0
         var pinchY = 0
-        fun span(e: MotionEvent) = maxOf(1f, kotlin.math.hypot(e.getRawX(1) - e.getRawX(0), e.getRawY(1) - e.getRawY(0)))
+        fun span(e: MotionEvent) = maxOf(1f, kotlin.math.hypot(e.getX(1) - e.getX(0), e.getY(1) - e.getY(0)))
         fun pinch(e: MotionEvent) {
             when (e.actionMasked) {
                 MotionEvent.ACTION_POINTER_DOWN -> if (e.pointerCount == 2 && !minimized) {

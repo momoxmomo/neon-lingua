@@ -14,7 +14,7 @@ android {
 
     defaultConfig {
         applicationId = "com.neonlingua.translator"
-        minSdk = 29
+        minSdk = if (mine) 28 else 29   // Android 9 で使える PIPE は自分用の版だけ
         targetSdk = 34
         versionCode = 8
         versionName = "1.5"

@@ -177,6 +177,12 @@ class MainActivity : AppCompatActivity() {
     // 開始までの手順:重ねて表示の許可 → マイク権限 → 画面・音声の取り込み許可
     private fun startFlow() {
         if (asking) return
+        // Android 9 には他のアプリの音を取り込む仕組みがないので、FLOAT と TUBE は使えない(マイクでは拾わない。本人の指示 2026-12-30)
+        if (Build.VERSION.SDK_INT < 29) {
+            info.text = "Android 9では使えません。PIPEを使ってください"
+            android.widget.Toast.makeText(this, info.text, android.widget.Toast.LENGTH_LONG).show()
+            return
+        }
         // もう動いているときは、新しく始めずにそれを前に出す
         if (!embedMode && CaptionService.mode == CaptionService.Mode.WINDOW) {
             CaptionService.setOverlayMinimized?.invoke(false)
